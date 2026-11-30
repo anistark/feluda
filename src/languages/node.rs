@@ -2038,7 +2038,9 @@ fn redact(url: &str) -> String {
 
 /// What one version states. An entry with neither `license` nor `licenses` states nothing feluda can
 /// read — the abbreviated metadata npm asks for carries no license at all — so `npm view` is asked;
-/// only a key that is there and empty is a package saying it has no license.
+/// only a key that is there and empty is a package saying it has no license. A field that is there
+/// but unreadable as a license (`null`, a number, `{}`, an empty list) answers no license too: both
+/// readers read the same document, so `npm view` cannot answer anything else for it.
 fn answer_from_version(entry: &Value, package_name: &str, resolved: &str) -> RegistryAnswer {
     if entry.get("license").is_none() && entry.get("licenses").is_none() {
         log(
@@ -2124,8 +2126,8 @@ fn npm_version_req(spec: &str) -> Option<VersionReq> {
     VersionReq::parse(&req).ok()
 }
 
-/// The license one version of a packument, or a version document, states: `license`, a string or a
-/// legacy `{"type": …}` object, then the first entry of the legacy `licenses` array.
+/// The license one version of a packument, or a version document, states: `license`, a string, a
+/// legacy `{"type": …}` object or a list, then the first entry of the legacy `licenses` array.
 ///
 /// `npm view`'s array answer is a different shape — one entry per matching version, newest last —
 /// so `license_from_npm_view_output` keeps its own reader.
@@ -2134,6 +2136,12 @@ fn license_from_packument_version(version: &Value) -> Option<String> {
         let text = match value {
             Value::String(text) => text.trim().to_string(),
             Value::Object(map) => map.get("type")?.as_str()?.trim().to_string(),
+            // A few packages list several licenses in `license` itself
+            // (`pause-stream@0.0.11` is `["MIT", "Apache2"]`). `npm view` prints
+            // the list back and keeps the last entry, so this keeps the last
+            // readable one: answering what the old path answered matters more
+            // here than choosing between two licenses.
+            Value::Array(entries) => return entries.iter().rev().find_map(text),
             _ => return None,
         };
         (!text.is_empty()).then_some(text)
@@ -3735,6 +3743,28 @@ packages:
         );
         assert_eq!(
             license_from_packument_version(&serde_json::json!({"license": ""})),
+            None
+        );
+        // `pause-stream@0.0.11` lists two licenses in `license` itself; `npm view` answers
+        // `Apache2` for it, so the HTTP path has to answer the same.
+        assert_eq!(
+            license_from_packument_version(&serde_json::json!({"license": ["MIT", "Apache2"]}))
+                .as_deref(),
+            Some("Apache2")
+        );
+        assert_eq!(
+            license_from_packument_version(
+                &serde_json::json!({"license": ["MIT", {"type": "ISC"}]})
+            )
+            .as_deref(),
+            Some("ISC")
+        );
+        assert_eq!(
+            license_from_packument_version(&serde_json::json!({"license": []})),
+            None
+        );
+        assert_eq!(
+            license_from_packument_version(&serde_json::json!({"license": [1, null]})),
             None
         );
         assert_eq!(license_from_packument_version(&serde_json::json!({})), None);
