@@ -35,11 +35,7 @@ fn is_valid_github_repo_path(repo_path: &str) -> bool {
         return false;
     }
     let repo_name_clean = repo_name.strip_suffix(".git").unwrap_or(repo_name);
-    if !is_valid_github_repo_name(repo_name_clean) {
-        return false;
-    }
-
-    true
+    is_valid_github_repo_name(repo_name_clean)
 }
 
 fn is_valid_github_username(username: &str) -> bool {
