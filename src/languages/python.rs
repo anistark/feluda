@@ -376,6 +376,7 @@ fn lookup_python_licenses(
                     ecosystem: Ecosystem::Pypi,
                     sub_project,
                     qualifiers: Default::default(),
+                    stated_license: None,
                 }
             })
             .collect()

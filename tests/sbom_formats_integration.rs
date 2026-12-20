@@ -411,11 +411,13 @@ fn spdx_3_is_ingested_and_enriched_with_relationships() {
 }
 
 /// A Node project whose dependencies state their licenses in `node_modules`, so they resolve
-/// locally: a listed id, a registry style title, and an expression with an unlisted id in it.
+/// locally: a listed id, a registry's wording for a listed license, a title no SPDX id names, and
+/// an expression with an unlisted id in it.
 fn node_project(dir: &Path) {
     let dependencies = [
         ("listed", "MIT"),
-        ("titled", "The Apache Software License, Version 2.0"),
+        ("worded", "The Apache Software License, Version 2.0"),
+        ("titled", "Acme Shared Source License, Version 2.0"),
         ("mixed", "Custom-1.0 OR MIT"),
     ];
     let manifest = serde_json::json!({
@@ -475,8 +477,11 @@ fn spdx_is_written_as_tag_value_and_reads_back() {
         let path = format!("{}.spdx", output_base.display());
         let written = fs::read_to_string(&path).unwrap();
         assert!(written.starts_with(expected), "{written}");
+        // Registry wording for a listed license is written as the id it names (#295). A title
+        // nothing can name is still a `LicenseRef-`.
+        assert!(written.contains("PackageLicenseConcluded: Apache-2.0\n"));
         assert!(written.contains(
-            "PackageLicenseConcluded: LicenseRef-feluda-The-Apache-Software-License-Version-2.0\n"
+            "PackageLicenseConcluded: LicenseRef-feluda-Acme-Shared-Source-License-Version-2.0\n"
         ));
         assert!(written.contains("PackageLicenseDeclared: LicenseRef-feluda-Custom-1.0 OR MIT\n"));
         assert_validates(temp.path(), &path, "SPDX tag:value");
@@ -487,9 +492,10 @@ fn spdx_is_written_as_tag_value_and_reads_back() {
             &["--sbom-input", &path, "--json"],
             None,
         ));
+        assert_eq!(find(&report, "worded")["license"], "Apache-2.0");
         assert_eq!(
             find(&report, "titled")["license"],
-            "The Apache Software License, Version 2.0"
+            "Acme Shared Source License, Version 2.0"
         );
         assert_eq!(find(&report, "mixed")["license"], "Custom-1.0 OR MIT");
     }
@@ -534,11 +540,12 @@ fn spdx_3_is_written_and_reads_back() {
         &["--sbom-input", path.to_str().unwrap(), "--json"],
         None,
     ));
-    assert_eq!(report.len(), 3, "{report:#?}");
+    assert_eq!(report.len(), 4, "{report:#?}");
     assert_eq!(find(&report, "listed")["license"], "MIT");
+    assert_eq!(find(&report, "worded")["license"], "Apache-2.0");
     assert_eq!(
         find(&report, "titled")["license"],
-        "The Apache Software License, Version 2.0"
+        "Acme Shared Source License, Version 2.0"
     );
     assert_eq!(find(&report, "mixed")["license"], "Custom-1.0 OR MIT");
 }
@@ -618,7 +625,8 @@ fn cyclonedx_is_written_as_xml_and_reads_back() {
             )),
             "{written}"
         );
-        // A title is a name, never an id, and 1.6 says the license was declared.
+        // A title no SPDX id names is a name, never an id, and 1.6 says the license was
+        // declared. Registry wording for a listed license is written as that id (#295).
         let acknowledgement = if version == "1.6" {
             " acknowledgement=\"declared\""
         } else {
@@ -626,7 +634,13 @@ fn cyclonedx_is_written_as_xml_and_reads_back() {
         };
         assert!(
             written.contains(&format!(
-                "<license{acknowledgement}><name>The Apache Software License, Version 2.0</name></license>"
+                "<license{acknowledgement}><name>Acme Shared Source License, Version 2.0</name></license>"
+            )),
+            "{written}"
+        );
+        assert!(
+            written.contains(&format!(
+                "<license{acknowledgement}><id>Apache-2.0</id></license>"
             )),
             "{written}"
         );
@@ -637,8 +651,9 @@ fn cyclonedx_is_written_as_xml_and_reads_back() {
             &["--sbom-input", &path, "--json"],
             None,
         ));
-        assert_eq!(report.len(), 3, "{report:#?}");
+        assert_eq!(report.len(), 4, "{report:#?}");
         assert_eq!(find(&report, "listed")["license"], "MIT");
+        assert_eq!(find(&report, "worded")["license"], "Apache-2.0");
         assert_eq!(find(&report, "mixed")["license"], "Custom-1.0 OR MIT");
     }
 }

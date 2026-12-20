@@ -541,6 +541,10 @@ fn analyze_dependencies(config: &CheckConfig) -> FeludaResult<(Vec<LicenseInfo>,
         analyzed_data.extend(vendored_findings);
     }
 
+    // The dependencies were rewritten in `parse_root`. This covers what the two scans above added,
+    // and changes nothing in a finding that is already an SPDX expression.
+    licenses::normalize_findings(&mut analyzed_data, config.strict);
+
     // Last resort for anything still unresolved. The other two sources run this themselves, since
     // an ingested SBOM has to be enriched with the result and a cataloged filesystem is finished
     // by the time it returns.

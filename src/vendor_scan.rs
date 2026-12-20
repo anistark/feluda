@@ -414,6 +414,7 @@ pub fn scan_vendored_packages(
                 ecosystem: Ecosystem::Generic,
                 sub_project: None,
                 qualifiers: Default::default(),
+                stated_license: None,
             }
         })
         .collect()
@@ -453,6 +454,7 @@ person obtaining a copy of this software and associated documentation files.\n";
             ecosystem,
             sub_project: None,
             qualifiers: Default::default(),
+            stated_license: None,
         }
     }
 

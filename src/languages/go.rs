@@ -130,6 +130,7 @@ fn lookup_go_licenses(
                     ecosystem: Ecosystem::Golang,
                     sub_project: None,
                     qualifiers: Default::default(),
+                    stated_license: None,
                 }
             })
             .collect()

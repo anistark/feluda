@@ -1597,6 +1597,7 @@ mod tests {
                 ecosystem: Ecosystem::Cargo,
                 sub_project: None,
                 qualifiers: Default::default(),
+                stated_license: None,
             },
             LicenseInfo {
                 name: "tokio".to_string(),
@@ -1608,6 +1609,7 @@ mod tests {
                 ecosystem: Ecosystem::Cargo,
                 sub_project: None,
                 qualifiers: Default::default(),
+                stated_license: None,
             },
         ]
     }
@@ -1848,6 +1850,7 @@ mod tests {
                 ecosystem: Ecosystem::Cargo,
                 sub_project: None,
                 qualifiers: Default::default(),
+                stated_license: None,
             },
             LicenseInfo {
                 name: "package2".to_string(),
@@ -1859,6 +1862,7 @@ mod tests {
                 ecosystem: Ecosystem::Cargo,
                 sub_project: None,
                 qualifiers: Default::default(),
+                stated_license: None,
             },
             LicenseInfo {
                 name: "package3".to_string(),
@@ -1870,6 +1874,7 @@ mod tests {
                 ecosystem: Ecosystem::Cargo,
                 sub_project: None,
                 qualifiers: Default::default(),
+                stated_license: None,
             },
         ];
 
@@ -1919,6 +1924,7 @@ mod tests {
             ecosystem: Ecosystem::Cargo,
             sub_project: None,
             qualifiers: Default::default(),
+            stated_license: None,
         }];
 
         let content = generate_notice_content(&test_data);
@@ -1961,6 +1967,7 @@ mod tests {
             ecosystem: Ecosystem::Cargo,
             sub_project: None,
             qualifiers: Default::default(),
+            stated_license: None,
         }];
 
         generate_notice_file(&license_data, path);
@@ -1995,6 +2002,7 @@ mod tests {
             ecosystem: Ecosystem::Cargo,
             sub_project: None,
             qualifiers: Default::default(),
+            stated_license: None,
         }];
 
         generate_notice_file(&license_data, path);
@@ -2021,6 +2029,7 @@ mod tests {
             ecosystem: Ecosystem::Cargo,
             sub_project: None,
             qualifiers: Default::default(),
+            stated_license: None,
         }];
 
         generate_third_party_licenses_file(&license_data, path);

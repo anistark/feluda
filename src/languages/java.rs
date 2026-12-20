@@ -13,7 +13,7 @@ use crate::config::FeludaConfig;
 use crate::debug::{log, log_error, LogLevel};
 use crate::licenses::{
     detect_license_from_content, fetch_licenses_from_github, is_license_restrictive,
-    normalize_license_id, LicenseCompatibility, LicenseInfo,
+    LicenseCompatibility, LicenseInfo,
 };
 use crate::purl::Ecosystem;
 
@@ -93,6 +93,7 @@ pub fn analyze_java_licenses(
                 ecosystem: Ecosystem::Maven,
                 sub_project: None,
                 qualifiers: Default::default(),
+                stated_license: None,
             }
         })
         .collect()
@@ -987,11 +988,11 @@ fn extract_license_from_pom_content(content: &str) -> Option<String> {
     // Extract <licenses><license><name>...</name>
     let re = Regex::new(r"(?s)<licenses>.*?<license>.*?<name>(.*?)</name>.*?</license>").ok()?;
     // A `<name>` is written by the artifact's authors, not in SPDX: "Apache License, Version 2.0",
-    // "EPL 2.0", "GPL2 w/ CPE". Everything downstream — the registry lookup, the restrictive list,
-    // the CycloneDX writer — speaks ids, and a prose copyleft name matches none of them, so it would
-    // classify as permissive. Normalize here, where the prose enters.
+    // "EPL 2.0", "GPL2 w/ CPE". It leaves here as written: `licenses::normalize_findings` rewrites
+    // it to the SPDX expression it names once the findings are final, and keeps this wording next
+    // to it in the report.
     re.captures(content)
-        .map(|c| normalize_license_id(c[1].trim()))
+        .map(|c| c[1].trim().to_string())
         .filter(|s| !s.is_empty())
 }
 
@@ -1551,10 +1552,10 @@ dependencies {
   </license>
 </licenses>"#;
 
-        // The `<name>` is prose; what leaves this function is the SPDX id the rest of the pipeline
-        // speaks, because a prose copyleft name matches neither the registry nor the restrictive list.
+        // The `<name>` is prose, and leaves this function as written. `normalize_findings` turns
+        // it into the SPDX id once the findings are final, and keeps the wording for the report.
         let license = extract_license_from_pom_content(content);
-        assert_eq!(license, Some("Apache-2.0".to_string()));
+        assert_eq!(license, Some("Apache License, Version 2.0".to_string()));
     }
 
     #[test]
@@ -1883,7 +1884,7 @@ dependencies {
 
         assert_eq!(
             extract_license_from_pom_content(content),
-            Some("MIT".to_string())
+            Some("MIT License".to_string())
         );
     }
 

@@ -57,6 +57,10 @@ Use this template when you want to declare an updated restrictive posture.
 
 Feluda merges these settings with its defaults so you can safely extend or narrow the watch list.
 
+Entries are matched against the SPDX id Feluda reports. Where a registry states a license in
+words and Feluda reports the id those words name, an entry written against the wording
+(``"Apache License, Version 2.0"``) still matches, so existing lists keep working.
+
 Run this command whenever you want to make sure the new configuration takes effect immediately.
 
 .. code-block:: bash

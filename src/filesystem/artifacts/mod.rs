@@ -234,6 +234,7 @@ fn dedupe(artifacts: Vec<Artifact>) -> Vec<LicenseInfo> {
             ecosystem: artifact.ecosystem,
             sub_project: None,
             qualifiers: Default::default(),
+            stated_license: None,
         });
     }
 

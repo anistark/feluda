@@ -226,6 +226,7 @@ pub fn scan_own_source_headers(
                 ecosystem: Ecosystem::Generic,
                 sub_project: None,
                 qualifiers: Default::default(),
+                stated_license: None,
             }
         })
         .collect()
