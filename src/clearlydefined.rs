@@ -692,6 +692,7 @@ mod tests {
             ecosystem,
             sub_project: None,
             qualifiers: Default::default(),
+            stated_license: None,
         }
     }
 

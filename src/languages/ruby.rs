@@ -78,6 +78,7 @@ pub fn analyze_ruby_licenses(file_path: &str, config: &FeludaConfig) -> Vec<Lice
                 ecosystem: Ecosystem::Gem,
                 sub_project: None,
                 qualifiers: Default::default(),
+                stated_license: None,
             }
         })
         .collect()

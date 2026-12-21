@@ -32,6 +32,31 @@ it. When scanning a workspace or monorepo, entries additionally carry a
 ``sub_project`` field listing the workspace member(s) that pull in that
 dependency. That field is omitted on single-project scans.
 
+``license`` is an SPDX id or expression wherever Feluda can name one. Maven, CRAN,
+PyPI and NuGet often state a license in words, such as "Apache License, Version 2.0",
+``GPL (>= 2)`` or ``MIT + file LICENSE``. Feluda reports the id those words name
+(``Apache-2.0``, ``GPL-2.0-or-later``, ``MIT``) and keeps the registry's wording in a
+``stated_license`` field, which is omitted when nothing was rewritten:
+
+.. code-block:: text
+
+   {
+     "name": "com.google.guava:guava",
+     "version": "33.7.1-jre",
+     "license": "Apache-2.0",
+     "stated_license": "Apache License, Version 2.0",
+     "is_restrictive": false,
+     "compatibility": "Unknown",
+     "osi_status": "Approved",
+     "ecosystem": "maven",
+     "purl": "pkg:maven/com.google.guava/guava@33.7.1-jre"
+   }
+
+Wording that leaves the license open stays as the registry wrote it, with no
+``stated_license``: a "GNU General Public License" with no version, a plain "BSD",
+or "Apache Software License". A GNU title with no version is still reported as
+restrictive, since every version of it is copyleft.
+
 .. code-block:: text
 
    [

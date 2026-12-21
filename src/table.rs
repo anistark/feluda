@@ -1486,6 +1486,7 @@ mod tests {
             ecosystem: Ecosystem::Cargo,
             sub_project: None,
             qualifiers: Default::default(),
+            stated_license: None,
         }];
 
         let app = App::new(test_data.clone(), Some("MIT".to_string()));
@@ -1521,6 +1522,7 @@ mod tests {
                 ecosystem: Ecosystem::Cargo,
                 sub_project: None,
                 qualifiers: Default::default(),
+                stated_license: None,
             },
             LicenseInfo {
                 name: "package2".to_string(),
@@ -1532,6 +1534,7 @@ mod tests {
                 ecosystem: Ecosystem::Cargo,
                 sub_project: None,
                 qualifiers: Default::default(),
+                stated_license: None,
             },
             LicenseInfo {
                 name: "package3".to_string(),
@@ -1543,6 +1546,7 @@ mod tests {
                 ecosystem: Ecosystem::Cargo,
                 sub_project: None,
                 qualifiers: Default::default(),
+                stated_license: None,
             },
         ];
 
@@ -1587,6 +1591,7 @@ mod tests {
             ecosystem: Ecosystem::Cargo,
             sub_project: None,
             qualifiers: Default::default(),
+            stated_license: None,
         }];
 
         let mut app = App::new(test_data, None);
@@ -1627,6 +1632,7 @@ mod tests {
                 ecosystem: Ecosystem::Cargo,
                 sub_project: None,
                 qualifiers: Default::default(),
+                stated_license: None,
             },
             LicenseInfo {
                 name: "short".to_string(),
@@ -1638,6 +1644,7 @@ mod tests {
                 ecosystem: Ecosystem::Cargo,
                 sub_project: None,
                 qualifiers: Default::default(),
+                stated_license: None,
             },
         ];
 
@@ -1679,6 +1686,7 @@ mod tests {
             ecosystem: Ecosystem::Cargo,
             sub_project: None,
             qualifiers: Default::default(),
+            stated_license: None,
         }];
 
         let (name_len, _, _, _, _, _) = constraint_len_calculator(&test_data);
@@ -1699,6 +1707,7 @@ mod tests {
                 ecosystem: Ecosystem::Cargo,
                 sub_project: None,
                 qualifiers: Default::default(),
+                stated_license: None,
             },
             LicenseInfo {
                 name: "incompatible".to_string(),
@@ -1710,6 +1719,7 @@ mod tests {
                 ecosystem: Ecosystem::Cargo,
                 sub_project: None,
                 qualifiers: Default::default(),
+                stated_license: None,
             },
             LicenseInfo {
                 name: "unknown".to_string(),
@@ -1721,6 +1731,7 @@ mod tests {
                 ecosystem: Ecosystem::Cargo,
                 sub_project: None,
                 qualifiers: Default::default(),
+                stated_license: None,
             },
         ];
 
@@ -1742,6 +1753,7 @@ mod tests {
                 ecosystem: Ecosystem::Cargo,
                 sub_project: None,
                 qualifiers: Default::default(),
+                stated_license: None,
             },
             LicenseInfo {
                 name: "package2".to_string(),
@@ -1753,6 +1765,7 @@ mod tests {
                 ecosystem: Ecosystem::Cargo,
                 sub_project: None,
                 qualifiers: Default::default(),
+                stated_license: None,
             },
         ];
 
@@ -1804,6 +1817,7 @@ mod tests {
                 ecosystem: Ecosystem::Cargo,
                 sub_project: None,
                 qualifiers: Default::default(),
+                stated_license: None,
             },
             LicenseInfo {
                 name: "much_longer_name".to_string(),
@@ -1815,6 +1829,7 @@ mod tests {
                 ecosystem: Ecosystem::Cargo,
                 sub_project: None,
                 qualifiers: Default::default(),
+                stated_license: None,
             },
         ];
 
@@ -1840,6 +1855,7 @@ mod tests {
                 ecosystem: Ecosystem::Cargo,
                 sub_project: None,
                 qualifiers: Default::default(),
+                stated_license: None,
             },
             LicenseInfo {
                 name: "apple".to_string(),
@@ -1851,6 +1867,7 @@ mod tests {
                 ecosystem: Ecosystem::Cargo,
                 sub_project: None,
                 qualifiers: Default::default(),
+                stated_license: None,
             },
             LicenseInfo {
                 name: "banana".to_string(),
@@ -1862,6 +1879,7 @@ mod tests {
                 ecosystem: Ecosystem::Cargo,
                 sub_project: None,
                 qualifiers: Default::default(),
+                stated_license: None,
             },
         ];
 
@@ -1891,6 +1909,7 @@ mod tests {
                 ecosystem: Ecosystem::Cargo,
                 sub_project: None,
                 qualifiers: Default::default(),
+                stated_license: None,
             },
             LicenseInfo {
                 name: "zebra".to_string(),
@@ -1902,6 +1921,7 @@ mod tests {
                 ecosystem: Ecosystem::Cargo,
                 sub_project: None,
                 qualifiers: Default::default(),
+                stated_license: None,
             },
         ];
 
@@ -1929,6 +1949,7 @@ mod tests {
                 ecosystem: Ecosystem::Cargo,
                 sub_project: None,
                 qualifiers: Default::default(),
+                stated_license: None,
             },
             LicenseInfo {
                 name: "package2".to_string(),
@@ -1940,6 +1961,7 @@ mod tests {
                 ecosystem: Ecosystem::Cargo,
                 sub_project: None,
                 qualifiers: Default::default(),
+                stated_license: None,
             },
         ];
 
@@ -1969,6 +1991,7 @@ mod tests {
             ecosystem: Ecosystem::Cargo,
             sub_project: None,
             qualifiers: Default::default(),
+            stated_license: None,
         }];
 
         let mut app = App::new(test_data, None);
@@ -2000,6 +2023,7 @@ mod tests {
             ecosystem: Ecosystem::Cargo,
             sub_project: None,
             qualifiers: Default::default(),
+            stated_license: None,
         }];
 
         let mut app = App::new(test_data, None);
@@ -2033,6 +2057,7 @@ mod tests {
                 ecosystem: Ecosystem::Cargo,
                 sub_project: None,
                 qualifiers: Default::default(),
+                stated_license: None,
             },
             LicenseInfo {
                 name: "apple".to_string(),
@@ -2044,6 +2069,7 @@ mod tests {
                 ecosystem: Ecosystem::Cargo,
                 sub_project: None,
                 qualifiers: Default::default(),
+                stated_license: None,
             },
         ];
 
@@ -2075,6 +2101,7 @@ mod tests {
             ecosystem: Ecosystem::Cargo,
             sub_project: None,
             qualifiers: Default::default(),
+            stated_license: None,
         }];
 
         let app = App::new(test_data, None);
@@ -2098,6 +2125,7 @@ mod tests {
                 ecosystem: Ecosystem::Cargo,
                 sub_project: None,
                 qualifiers: Default::default(),
+                stated_license: None,
             },
             LicenseInfo {
                 name: "package2".to_string(),
@@ -2109,6 +2137,7 @@ mod tests {
                 ecosystem: Ecosystem::Cargo,
                 sub_project: None,
                 qualifiers: Default::default(),
+                stated_license: None,
             },
             LicenseInfo {
                 name: "package3".to_string(),
@@ -2120,6 +2149,7 @@ mod tests {
                 ecosystem: Ecosystem::Cargo,
                 sub_project: None,
                 qualifiers: Default::default(),
+                stated_license: None,
             },
         ];
 
@@ -2150,6 +2180,7 @@ mod tests {
                 ecosystem: Ecosystem::Cargo,
                 sub_project: None,
                 qualifiers: Default::default(),
+                stated_license: None,
             },
             LicenseInfo {
                 name: "package2".to_string(),
@@ -2161,6 +2192,7 @@ mod tests {
                 ecosystem: Ecosystem::Cargo,
                 sub_project: None,
                 qualifiers: Default::default(),
+                stated_license: None,
             },
             LicenseInfo {
                 name: "package3".to_string(),
@@ -2172,6 +2204,7 @@ mod tests {
                 ecosystem: Ecosystem::Cargo,
                 sub_project: None,
                 qualifiers: Default::default(),
+                stated_license: None,
             },
         ];
 
@@ -2200,6 +2233,7 @@ mod tests {
                 ecosystem: Ecosystem::Cargo,
                 sub_project: None,
                 qualifiers: Default::default(),
+                stated_license: None,
             },
             LicenseInfo {
                 name: "package2".to_string(),
@@ -2211,6 +2245,7 @@ mod tests {
                 ecosystem: Ecosystem::Cargo,
                 sub_project: None,
                 qualifiers: Default::default(),
+                stated_license: None,
             },
             LicenseInfo {
                 name: "package3".to_string(),
@@ -2222,6 +2257,7 @@ mod tests {
                 ecosystem: Ecosystem::Cargo,
                 sub_project: None,
                 qualifiers: Default::default(),
+                stated_license: None,
             },
         ];
 

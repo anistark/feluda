@@ -24,7 +24,8 @@ use crate::cli::with_spinner;
 use crate::debug::{log, FeludaError, FeludaResult, LogLevel};
 use crate::languages::resolve_license_for;
 use crate::licenses::{
-    classify_findings, detect_license_from_content, LicenseCompatibility, LicenseInfo, OsiStatus,
+    classify_findings, detect_license_from_content, normalize_findings, LicenseCompatibility,
+    LicenseInfo, OsiStatus,
 };
 use crate::purl::{parse_purl, Ecosystem};
 use crate::sbom::cyclonedx::convert_spdx_license_to_cyclonedx;
@@ -75,6 +76,9 @@ pub fn ingest_sbom(
 
     resolve_missing_licenses(&mut components, &mut origins, no_local);
     classify_findings(&mut components, strict);
+    // A registry answers in its own wording as often as an id. The enriched document only writes
+    // the components feluda resolved, so a license the input stated is still written as it came.
+    normalize_findings(&mut components, strict);
     // Before the enriched document is written, so what it states is everything feluda resolved.
     for index in crate::clearlydefined::resolve_unknown_licenses(&mut components, strict) {
         origins[index].resolved = true;
@@ -229,6 +233,7 @@ fn component_info(
         ecosystem,
         sub_project: None,
         qualifiers,
+        stated_license: None,
     }
 }
 

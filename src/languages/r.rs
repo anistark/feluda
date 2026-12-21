@@ -234,6 +234,7 @@ fn lookup_r_licenses(
                     ecosystem: Ecosystem::Cran,
                     sub_project: None,
                     qualifiers: Default::default(),
+                    stated_license: None,
                 }
             })
             .collect()

@@ -356,10 +356,18 @@ pub fn parse_root_with_config(
         &format!("Total dependencies found: {}", licenses.len()),
     );
 
-    // Filter out ignored licenses
+    // Registry wording becomes the SPDX expression it names before anything below reads it.
     let mut licenses = licenses;
+    crate::licenses::normalize_findings(&mut licenses, config.strict);
+
+    // Filter out ignored licenses. An `ignore` entry may have been written against the registry's
+    // wording, so that is checked as well as the id.
     let ignored_count = licenses.len();
-    licenses.retain(|license| !crate::licenses::is_license_ignored(license.license.as_deref()));
+    licenses.retain(|license| {
+        !crate::licenses::is_license_ignored(license.license.as_deref())
+            && (license.stated_license.is_none()
+                || !crate::licenses::is_license_ignored(license.stated_license.as_deref()))
+    });
     let filtered_count = licenses.len();
     if ignored_count != filtered_count {
         log(

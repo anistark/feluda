@@ -369,6 +369,7 @@ pub fn analyze_js_licenses_with_config(
                 ecosystem: Ecosystem::Npm,
                 sub_project,
                 qualifiers: Default::default(),
+                stated_license: None,
             }
         })
         .collect()
