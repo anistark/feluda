@@ -39,6 +39,8 @@ const LOCK_FILES: &[&str] = &[
     "go.work.sum",        // Go workspaces
     "uv.lock",            // Python (uv)
     "packages.lock.json", // .NET
+    "Manifest.toml",      // Julia
+    "JuliaManifest.toml", // Julia
 ];
 
 /// Directory names that are pruned from both discovery and change detection.
