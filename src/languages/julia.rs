@@ -30,6 +30,7 @@ struct JuliaDependency {
     tree_hash: Option<String>,
     path: Option<PathBuf>,
     repo_url: Option<String>,
+    stdlib: bool,
 }
 
 pub fn analyze_julia_licenses(
@@ -46,6 +47,7 @@ pub fn analyze_julia_licenses(
     let project_dir = file_path.parent().unwrap_or(Path::new("."));
     let project = read_toml(file_path).unwrap_or_default();
 
+    let mut julia_version = None;
     let deps = match find_manifest(project_dir) {
         Some(manifest) => {
             log(
@@ -54,9 +56,12 @@ pub fn analyze_julia_licenses(
             );
             // A workspace manifest (Julia 1.12+) lists the project itself as a `path` entry.
             let own_uuid = project.get("uuid").and_then(Value::as_str);
-            read_toml(&manifest)
-                .map(|table| parse_manifest(&table, project_dir))
-                .unwrap_or_default()
+            let table = read_toml(&manifest).unwrap_or_default();
+            julia_version = table
+                .get("julia_version")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            parse_manifest(&table, project_dir)
                 .into_iter()
                 .filter(|dep| own_uuid.is_none() || dep.uuid.as_deref() != own_uuid)
                 .collect()
@@ -90,11 +95,16 @@ pub fn analyze_julia_licenses(
     };
 
     let depots = depot_paths();
+    let stdlib_dirs = if no_local {
+        Vec::new()
+    } else {
+        stdlib_dirs(julia_version.as_deref(), &depots)
+    };
 
     super::with_lookup_pool(config, || {
         deps.par_iter()
             .map(|dep| {
-                let license = resolve_license(dep, &depots, no_local);
+                let license = resolve_license(dep, &depots, &stdlib_dirs, no_local);
                 let is_restrictive =
                     is_license_restrictive(&Some(license.clone()), &known_licenses, config.strict);
 
@@ -172,7 +182,7 @@ fn find_manifest(project_dir: &Path) -> Option<PathBuf> {
     versioned.pop().map(|(_, path)| path)
 }
 
-/// Every package the manifest pins, minus the standard libraries that ship inside Julia.
+/// Every package the manifest pins, standard libraries included.
 ///
 /// Format 2 manifests keep packages under `[deps]`; format 1 manifests (Julia 1.0 to 1.6) keep
 /// them at the top level. Either way each name maps to an array of entries, one per UUID.
@@ -191,16 +201,6 @@ fn parse_manifest(manifest: &Table, project_dir: &Path) -> Vec<JuliaDependency> 
                 .filter_map(Value::as_table)
                 .map(move |entry| manifest_entry(name, entry, project_dir))
         })
-        .filter(|dep| {
-            let bundled = dep.tree_hash.is_none() && dep.path.is_none() && dep.repo_url.is_none();
-            if bundled {
-                log(
-                    LogLevel::Info,
-                    &format!("Skipping Julia standard library: {}", dep.name),
-                );
-            }
-            !bundled
-        })
         .collect();
 
     deps.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.uuid.cmp(&b.uuid)));
@@ -209,13 +209,19 @@ fn parse_manifest(manifest: &Table, project_dir: &Path) -> Vec<JuliaDependency> 
 
 fn manifest_entry(name: &str, entry: &Table, project_dir: &Path) -> JuliaDependency {
     let field = |key: &str| entry.get(key).and_then(Value::as_str).map(str::to_string);
+    let tree_hash = field("git-tree-sha1");
+    let path = field("path").map(|path| project_dir.join(path));
+    let repo_url = field("repo-url");
+    // Only a standard library, which ships inside Julia, has none of these.
+    let stdlib = tree_hash.is_none() && path.is_none() && repo_url.is_none();
     JuliaDependency {
         name: name.to_string(),
         uuid: field("uuid"),
         version: field("version").unwrap_or_default(),
-        tree_hash: field("git-tree-sha1"),
-        path: field("path").map(|path| project_dir.join(path)),
-        repo_url: field("repo-url"),
+        tree_hash,
+        path,
+        repo_url,
+        stdlib,
     }
 }
 
@@ -233,6 +239,7 @@ fn parse_project(project: &Table) -> Vec<JuliaDependency> {
             tree_hash: None,
             path: None,
             repo_url: None,
+            stdlib: false,
         })
         .collect();
     deps.sort_by(|a, b| a.name.cmp(&b.name));
@@ -243,15 +250,21 @@ fn parse_project(project: &Table) -> Vec<JuliaDependency> {
 // LICENSE RESOLUTION
 // =============================================================================
 
-fn resolve_license(dep: &JuliaDependency, depots: &[PathBuf], no_local: bool) -> String {
+fn resolve_license(
+    dep: &JuliaDependency,
+    depots: &[PathBuf],
+    stdlib_dirs: &[PathBuf],
+    no_local: bool,
+) -> String {
+    if dep.stdlib {
+        return stdlib_license(&dep.name, stdlib_dirs);
+    }
+
     if !no_local {
-        if let Some(license) = installed_dir(dep, depots).as_deref().and_then(|dir| {
-            // `detect_license_in_dir` matches canonical names only, and `License.md` is common
-            // among Julia packages.
-            detect_license_in_dir(dir).or_else(|| {
-                read_license_text_in_dir(dir).and_then(|text| detect_license_from_content(&text))
-            })
-        }) {
+        if let Some(license) = installed_dir(dep, depots)
+            .as_deref()
+            .and_then(license_in_dir)
+        {
             return license;
         }
     }
@@ -263,6 +276,89 @@ fn resolve_license(dep: &JuliaDependency, depots: &[PathBuf], no_local: bool) ->
     repo.as_deref()
         .and_then(fetch_license_from_repo)
         .unwrap_or_else(|| "Unknown".to_string())
+}
+
+fn license_in_dir(dir: &Path) -> Option<String> {
+    // `detect_license_in_dir` matches canonical names only, and `License.md` is common among
+    // Julia packages.
+    detect_license_in_dir(dir).or_else(|| {
+        read_license_text_in_dir(dir).and_then(|text| detect_license_from_content(&text))
+    })
+}
+
+/// A standard library's license, read from the Julia installation that ships it.
+///
+/// Stdlibs maintained in their own repository carry its license file; the rest live in the Julia
+/// repository and are under Julia's MIT license. A JLL stdlib wraps a prebuilt binary whose
+/// license the installation does not ship, so it stays unresolved rather than reported as MIT.
+fn stdlib_license(name: &str, stdlib_dirs: &[PathBuf]) -> String {
+    if name.ends_with("_jll") {
+        log(
+            LogLevel::Warn,
+            &format!("{name} wraps a binary bundled with Julia whose license is not shipped"),
+        );
+        return "Unknown".to_string();
+    }
+    match stdlib_dirs
+        .iter()
+        .map(|dir| dir.join(name))
+        .find(|dir| dir.is_dir())
+    {
+        Some(dir) => license_in_dir(&dir).unwrap_or_else(|| "MIT".to_string()),
+        None => {
+            log(
+                LogLevel::Warn,
+                &format!("Julia standard library {name} not found in a Julia installation"),
+            );
+            "Unknown".to_string()
+        }
+    }
+}
+
+/// The `share/julia/stdlib/vX.Y` directories of the Julia installations Feluda can find, the
+/// one matching the manifest's `julia_version` first.
+///
+/// Installations are found through `JULIA_BINDIR`, the `julia` on `PATH` and juliaup's installs
+/// in the depots. Julia itself is never run.
+fn stdlib_dirs(julia_version: Option<&str>, depots: &[PathBuf]) -> Vec<PathBuf> {
+    let mut bindirs: Vec<PathBuf> = std::env::var_os("JULIA_BINDIR")
+        .map(PathBuf::from)
+        .into_iter()
+        .collect();
+    let exe = if cfg!(windows) { "julia.exe" } else { "julia" };
+    if let Some(path) = std::env::var_os("PATH") {
+        bindirs.extend(
+            std::env::split_paths(&path)
+                .map(|dir| dir.join(exe))
+                .filter(|julia| julia.is_file())
+                .filter_map(|julia| fs::canonicalize(julia).ok())
+                .filter_map(|julia| julia.parent().map(Path::to_path_buf)),
+        );
+    }
+    for depot in depots {
+        if let Ok(installs) = fs::read_dir(depot.join("juliaup")) {
+            bindirs.extend(installs.flatten().map(|install| install.path().join("bin")));
+        }
+    }
+
+    let mut dirs: Vec<PathBuf> = bindirs
+        .iter()
+        .filter_map(|bindir| fs::read_dir(bindir.join("../share/julia/stdlib")).ok())
+        .flat_map(|entries| entries.flatten().map(|entry| entry.path()))
+        .filter_map(|dir| fs::canonicalize(dir).ok())
+        .filter(|dir| dir.is_dir())
+        .collect();
+    dirs.sort();
+    dirs.dedup();
+
+    let wanted = julia_version.and_then(|version| {
+        let mut parts = version.split('.');
+        Some(format!("v{}.{}", parts.next()?, parts.next()?))
+    });
+    if let Some(wanted) = wanted {
+        dirs.sort_by_key(|dir| !dir.ends_with(&wanted));
+    }
+    dirs
 }
 
 /// Where the package's sources are on disk: its `path` for a developed package, otherwise
@@ -583,7 +679,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_format_2_manifest_and_skips_stdlibs() {
+    fn parses_format_2_manifest_with_stdlibs() {
         let manifest: Table = r#"
 julia_version = "1.11.1"
 manifest_format = "2.0"
@@ -615,11 +711,15 @@ version = "0.2.0"
 
         let deps = parse_manifest(&manifest, Path::new("/proj"));
         let names: Vec<&str> = deps.iter().map(|d| d.name.as_str()).collect();
-        assert_eq!(names, ["Forked", "JSON", "MyLocal"]);
-        assert_eq!(deps[1].version, "0.21.4");
-        assert_eq!(deps[2].path, Some(PathBuf::from("/proj/dev/MyLocal")));
+        assert_eq!(names, ["Dates", "Forked", "JSON", "MyLocal"]);
         assert_eq!(
-            deps[0].repo_url.as_deref(),
+            deps.iter().map(|d| d.stdlib).collect::<Vec<_>>(),
+            [true, false, false, false]
+        );
+        assert_eq!(deps[2].version, "0.21.4");
+        assert_eq!(deps[3].path, Some(PathBuf::from("/proj/dev/MyLocal")));
+        assert_eq!(
+            deps[1].repo_url.as_deref(),
             Some("https://github.com/someone/Forked.jl.git")
         );
     }
@@ -640,8 +740,9 @@ uuid = "ade2ca70-3891-5945-98fb-dc099432e06a"
         .unwrap();
 
         let deps = parse_manifest(&manifest, Path::new("."));
-        assert_eq!(deps.len(), 1);
-        assert_eq!(deps[0].name, "JSON");
+        let names: Vec<&str> = deps.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, ["Dates", "JSON"]);
+        assert!(deps[0].stdlib);
     }
 
     #[test]
@@ -697,6 +798,7 @@ JSON = "682c06a0-de6a-54ab-a142-c8b1cf79cde6"
             tree_hash: Some("9876e1e164b144ca45e9e3198d0b689cadfed9ff".to_string()),
             path: None,
             repo_url: None,
+            stdlib: false,
         };
         let dir = depot
             .path()
@@ -716,7 +818,7 @@ JSON = "682c06a0-de6a-54ab-a142-c8b1cf79cde6"
 
         let depots = vec![depot.path().to_path_buf()];
         assert_eq!(installed_dir(&dep, &depots), Some(dir));
-        assert_eq!(resolve_license(&dep, &depots, false), "MIT");
+        assert_eq!(resolve_license(&dep, &depots, &[], false), "MIT");
     }
 
     #[test]
@@ -826,8 +928,57 @@ JSON = "682c06a0-de6a-54ab-a142-c8b1cf79cde6"
             tree_hash: None,
             path: Some(dir.path().to_path_buf()),
             repo_url: None,
+            stdlib: false,
         };
-        assert_eq!(resolve_license(&dep, &[], false), "MIT");
+        assert_eq!(resolve_license(&dep, &[], &[], false), "MIT");
+    }
+
+    #[test]
+    fn stdlib_license_comes_from_the_julia_installation() {
+        let install = TempDir::new().unwrap();
+        let stdlib = install.path().join("share/julia/stdlib/v1.11");
+        fs::create_dir_all(stdlib.join("Dates")).unwrap();
+        fs::create_dir_all(stdlib.join("SparseArrays")).unwrap();
+        fs::write(
+            stdlib.join("SparseArrays/LICENSE.md"),
+            "Apache License\nVersion 2.0, January 2004\nhttp://www.apache.org/licenses/\n",
+        )
+        .unwrap();
+        let dirs = vec![stdlib];
+
+        assert_eq!(stdlib_license("Dates", &dirs), "MIT");
+        assert_eq!(stdlib_license("SparseArrays", &dirs), "Apache-2.0");
+        assert_eq!(stdlib_license("SuiteSparse_jll", &dirs), "Unknown");
+        assert_eq!(stdlib_license("Missing", &dirs), "Unknown");
+        assert_eq!(stdlib_license("Dates", &[]), "Unknown");
+    }
+
+    #[test]
+    fn stdlib_dirs_prefer_the_manifest_julia_version() {
+        let depot = TempDir::new().unwrap();
+        for version in ["julia-1.10.5", "julia-1.11.1"] {
+            let minor = &version["julia-".len()..version.rfind('.').unwrap()];
+            fs::create_dir_all(depot.path().join("juliaup").join(version).join("bin")).unwrap();
+            fs::create_dir_all(
+                depot
+                    .path()
+                    .join("juliaup")
+                    .join(version)
+                    .join(format!("share/julia/stdlib/v{minor}")),
+            )
+            .unwrap();
+        }
+        let depots = vec![depot.path().to_path_buf()];
+
+        for (version, first) in [("1.10.5", "v1.10"), ("1.11.1", "v1.11")] {
+            let dirs = stdlib_dirs(Some(version), &depots);
+            let found: Vec<_> = dirs
+                .iter()
+                .filter(|d| d.starts_with(depot.path().canonicalize().unwrap()))
+                .collect();
+            assert_eq!(found.len(), 2);
+            assert!(found[0].ends_with(first), "{version}: {found:?}");
+        }
     }
 
     #[test]

@@ -3,9 +3,9 @@
 //!
 //! The fixture is a project whose manifest pins one registered package (installed in a depot named
 //! by `JULIA_DEPOT_PATH`, under the slug Pkg would give it), one developed package tracked by
-//! `path`, a standard library, and the project itself, as a Julia 1.12 workspace manifest lists
-//! it. Only the first two are dependencies to report. Every license resolves from disk, so the run
-//! needs no network for them.
+//! `path`, a standard library (read from a Julia installation named by `JULIA_BINDIR`), and the
+//! project itself, as a Julia 1.12 workspace manifest lists it. All but the project are
+//! dependencies to report. Every license resolves from disk, so the run needs no network for them.
 
 use std::fs;
 use std::path::Path;
@@ -78,6 +78,9 @@ fn fixture(root: &Path) {
     let installed = root.join("depot/packages/AliasTables/N6kwW");
     fs::create_dir_all(&installed).unwrap();
     fs::write(installed.join("License.md"), MIT).unwrap();
+
+    fs::create_dir_all(root.join("julia/bin")).unwrap();
+    fs::create_dir_all(root.join("julia/share/julia/stdlib/v1.12/Dates")).unwrap();
 }
 
 #[test]
@@ -92,6 +95,8 @@ fn julia_manifest_licenses_resolve_from_the_depot() {
         .env("HOME", root.path())
         .env("XDG_CACHE_HOME", root.path().join("cache"))
         .env("JULIA_DEPOT_PATH", root.path().join("depot"))
+        .env("JULIA_BINDIR", root.path().join("julia/bin"))
+        .env("PATH", root.path().join("julia/bin"))
         .env("FELUDA_CLEARLYDEFINED_ENABLED", "false")
         .output()
         .expect("failed to run feluda binary");
@@ -122,6 +127,7 @@ fn julia_manifest_licenses_resolve_from_the_depot() {
         found,
         [
             ("AliasTables".into(), "1.1.3".into(), "MIT".into()),
+            ("Dates".into(), "1.11.0".into(), "MIT".into()),
             ("Helper".into(), "0.2.0".into(), "Apache-2.0".into()),
         ]
     );
