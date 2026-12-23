@@ -1688,7 +1688,8 @@ fn get_license_for_package(
         return license;
     }
 
-    // One request per package beats one Node process per package, so the registry answers first.
+    // One request per package beats one Node process per package, so the registry answers first
+    // when `npm config` could tell us which registry npm would use.
     match get_license_from_registry(project_root, name, version) {
         RegistryAnswer::License(license) => license,
         // A version that states an empty license has said what it has, and `npm view` reads the
@@ -1877,7 +1878,7 @@ pub(crate) fn get_license_from_npm_registry_api(
     }
 }
 
-/// The default npm registry, used when no `.npmrc` names another one.
+/// The default npm registry, used when the npm config names no other one.
 const DEFAULT_NPM_REGISTRY: &str = "https://registry.npmjs.org";
 
 /// What a registry answered.
@@ -1915,17 +1916,24 @@ fn deny_registry(registry: &str) -> bool {
 /// The license from the registry npm would use, over HTTP: one request per package instead of one
 /// Node process per package.
 ///
-/// `npm view` honours `.npmrc` (a custom or scoped registry, credentials, a proxy), which is why it
-/// was the first network step. Reading the registry keys out of `.npmrc` the way npm does lets the
-/// common case go over HTTP, and leaves `npm view` for what only it can do: a package from a
-/// registry that refused a request, and a spec a registry cannot answer (`file:`, a git URL, an
-/// `npm:` alias).
+/// `npm config ls --json` (run from the directory `npm prefix` gives) tells us the registry and
+/// scoped overrides npm itself would use, including environment and user config, so the common
+/// case goes over HTTP and `npm view` is left for what only it can do: a package from a registry
+/// that refused a request, and a spec a registry cannot answer (`file:`, a git URL, an `npm:`
+/// alias). When npm cannot report its config, `npm view` goes first instead of guessing.
 fn get_license_from_registry(
     project_root: &Path,
     package_name: &str,
     version: &str,
 ) -> RegistryAnswer {
-    let registry = npm_registry_for(Some(project_root), package_name);
+    let Some(config) = npm_project_config(project_root) else {
+        log(
+            LogLevel::Info,
+            "Could not read the npm registry configuration; asking npm view first",
+        );
+        return RegistryAnswer::Unavailable;
+    };
+    let registry = registry_from_config(&config, package_name);
     license_from_registry(&registry, package_name, version)
 }
 
@@ -2156,9 +2164,77 @@ fn license_from_packument_version(version: &Value) -> Option<String> {
     })
 }
 
-/// The registry npm would use for `package_name`.
-fn npm_registry_for(project_root: Option<&Path>, package_name: &str) -> String {
-    registry_from_config(&npm_config(project_root), package_name)
+/// The npm registry configuration for one project, read once per project root.
+///
+/// `npm config ls --json` fails inside a workspace member, so it runs in the directory `npm
+/// prefix` gives. `None` means npm could not tell us; the caller then asks `npm view` first
+/// instead of guessing the public registry.
+fn npm_project_config(project_root: &Path) -> Option<HashMap<String, String>> {
+    type ConfigCache = Mutex<HashMap<PathBuf, Option<HashMap<String, String>>>>;
+    static CONFIGS: LazyLock<ConfigCache> = LazyLock::new(Default::default);
+    let key = fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
+    if let Ok(cache) = CONFIGS.lock() {
+        if let Some(cached) = cache.get(&key) {
+            return cached.clone();
+        }
+    }
+    let resolved = resolve_npm_project_config(project_root);
+    if let Ok(mut cache) = CONFIGS.lock() {
+        cache.insert(key, resolved.clone());
+    }
+    resolved
+}
+
+fn resolve_npm_project_config(project_root: &Path) -> Option<HashMap<String, String>> {
+    let npm = npm_binary();
+    let prefix = crate::command::lookup(
+        "npm prefix",
+        Command::new(npm).arg("prefix").current_dir(project_root),
+    )
+    .ok()
+    .filter(|output| output.status.success())
+    .and_then(|output| String::from_utf8(output.stdout).ok())
+    .map(|text| PathBuf::from(text.trim()))
+    .filter(|dir| dir.is_dir());
+    let config_dir = prefix.as_deref().unwrap_or(project_root);
+    let output = crate::command::lookup(
+        "npm config",
+        Command::new(npm)
+            .args(["config", "ls", "--json"])
+            .current_dir(config_dir),
+    )
+    .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let json: Value = serde_json::from_slice(&output.stdout).ok()?;
+    registry_config_from_npm_json(&json)
+}
+
+/// The registry keys from `npm config ls --json`. A successful answer always states `registry`;
+/// an error object (e.g. `ENOWORKSPACES`) carries none and makes this `None` as well.
+fn registry_config_from_npm_json(json: &Value) -> Option<HashMap<String, String>> {
+    let config: HashMap<String, String> = json
+        .as_object()?
+        .iter()
+        .filter(|(key, _)| key.as_str() == "registry" || key.ends_with(":registry"))
+        .filter_map(|(key, value)| {
+            let value = value.as_str()?.trim();
+            (!value.is_empty()).then(|| (key.clone(), value.to_string()))
+        })
+        .collect();
+    config.contains_key("registry").then_some(config)
+}
+
+fn npm_binary() -> &'static str {
+    #[cfg(windows)]
+    {
+        "npm.cmd"
+    }
+    #[cfg(not(windows))]
+    {
+        "npm"
+    }
 }
 
 fn registry_from_config(config: &HashMap<String, String>, package_name: &str) -> String {
@@ -2174,51 +2250,6 @@ fn registry_from_config(config: &HashMap<String, String>, package_name: &str) ->
         .filter(|url| !url.trim().is_empty())
         .unwrap_or_else(|| DEFAULT_NPM_REGISTRY.to_string());
     url.trim().trim_end_matches('/').to_string()
-}
-
-/// The keys npm would see: `npm_config_registry`, the project's `.npmrc`, then the user's.
-fn npm_config(project_root: Option<&Path>) -> HashMap<String, String> {
-    let user = dirs::home_dir().map(|home| home.join(".npmrc"));
-    let project = project_root.map(|root| root.join(".npmrc"));
-    let mut config = layered_npm_config(user.as_deref(), project.as_deref());
-    // `npm_config_registry` beats every `.npmrc` npm read.
-    if let Ok(registry) = std::env::var("npm_config_registry") {
-        if !registry.trim().is_empty() {
-            config.insert("registry".to_string(), registry.trim().to_string());
-        }
-    }
-    config
-}
-
-/// npm layers `.npmrc` files per key: the user's first, then the project's, so a key the project
-/// states wins and a key it does not keeps the user's value.
-fn layered_npm_config(user: Option<&Path>, project: Option<&Path>) -> HashMap<String, String> {
-    let mut config = HashMap::new();
-    for path in [user, project].into_iter().flatten() {
-        if let Some(values) = read_npmrc(path) {
-            config.extend(values);
-        }
-    }
-    config
-}
-
-/// The `key=value` lines of one `.npmrc`, without `#` and `;` comments or a value's quotes.
-fn read_npmrc(path: &Path) -> Option<HashMap<String, String>> {
-    let content = fs::read_to_string(path).ok()?;
-    Some(
-        content
-            .lines()
-            .filter_map(|line| {
-                let line = line.trim();
-                if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
-                    return None;
-                }
-                let (key, value) = line.split_once('=')?;
-                let value = value.trim().trim_matches(|c| c == '"' || c == '\'');
-                Some((key.trim().to_string(), value.to_string()))
-            })
-            .collect(),
-    )
 }
 
 /// The license of one exact version, from its directory in pnpm's virtual store.
@@ -3622,37 +3653,36 @@ packages:
         assert_eq!(license_from_npm_view_output("undefined"), None);
     }
 
-    fn npmrc(dir: &std::path::Path, name: &str, body: &str) -> PathBuf {
-        let path = dir.join(name);
-        fs::write(&path, body).unwrap();
-        path
+    #[test]
+    fn npm_config_json_keeps_the_registry_keys() {
+        let config = registry_config_from_npm_json(&serde_json::json!({
+            "registry": "https://registry.example/",
+            "@acme:registry": "https://npm.acme.example/",
+            "cache": "/tmp/npm-cache",
+            "email": null
+        }))
+        .unwrap();
+        assert_eq!(
+            registry_from_config(&config, "left-pad"),
+            "https://registry.example"
+        );
+        assert_eq!(
+            registry_from_config(&config, "@acme/widget"),
+            "https://npm.acme.example"
+        );
+        assert_eq!(
+            registry_from_config(&config, "@other/widget"),
+            "https://registry.example"
+        );
     }
 
     #[test]
-    fn a_project_npmrc_beats_the_user_one() {
-        let temp = TempDir::new().unwrap();
-        let user = npmrc(
-            temp.path(),
-            "user.npmrc",
-            "# the user's registry\nregistry=https://user.example/\n//user.example/:_authToken=secret\n",
-        );
-        let project = npmrc(
-            temp.path(),
-            "project.npmrc",
-            "registry = \"https://project.example/\"\n",
-        );
-
-        let config = layered_npm_config(Some(&user), Some(&project));
-        assert_eq!(
-            registry_from_config(&config, "left-pad"),
-            "https://project.example"
-        );
-
-        // Without the project file the user's registry is what npm uses.
-        assert_eq!(
-            registry_from_config(&layered_npm_config(Some(&user), None), "left-pad"),
-            "https://user.example"
-        );
+    fn npm_config_json_without_a_registry_is_an_error_answer() {
+        assert!(registry_config_from_npm_json(&serde_json::json!({
+            "error": {"code": "ENOWORKSPACES"}
+        }))
+        .is_none());
+        assert!(registry_config_from_npm_json(&serde_json::json!({})).is_none());
     }
 
     #[test]

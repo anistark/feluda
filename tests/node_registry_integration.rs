@@ -217,21 +217,53 @@ fn seed_caches(home: &Path) {
     }
 }
 
-/// A fake `npm` first on `PATH`: it logs its arguments and its working directory, and answers
-/// `view` with a license the stub never states, so a report of WTFPL means a Node process ran.
+/// A fake `npm` first on `PATH`: it logs its arguments and its working directory, answers
+/// `view` with a license the stub never states, and answers `prefix` and `config ls --json`
+/// from the fixture's `.npmrc` files and environment.
 fn fake_npm(bin: &Path) -> PathBuf {
     fs::create_dir_all(bin).expect("failed to create the bin directory");
     let log = bin.join("npm-arguments.log");
     let script = bin.join("npm");
-    fs::write(
-        &script,
-        format!(
-            "#!/bin/sh\necho \"$@\" >> '{}'\necho \"$PWD\" >> '{}'\ncase \"$1\" in\n  view) echo '\"WTFPL\"' ;;\nesac\n",
-            log.display(),
-            npm_cwd_log(log.parent().expect("the log has no directory")).display()
-        ),
-    )
-    .expect("failed to write the fake npm");
+    let body = r#"#!/bin/sh
+echo "$@" >> '__LOG__'
+echo "$PWD" >> '__CWDLOG__'
+case "$1" in
+  view)
+    echo '"WTFPL"'
+    ;;
+  prefix)
+    if [ -n "${FAKE_NPM_PREFIX_DIR:-}" ]; then
+      printf '%s\n' "$FAKE_NPM_PREFIX_DIR"
+    else
+      printf '%s\n' "$PWD"
+    fi
+    ;;
+  config)
+    if [ -n "${FAKE_NPM_CONFIG_FAIL:-}" ]; then exit 1; fi
+    reg=""
+    if [ -f ".npmrc" ]; then
+      reg=$(sed -n 's/^[[:space:]]*registry[[:space:]]*=[[:space:]]*//p' ".npmrc" | tail -n 1 | tr -d '"')
+    fi
+    if [ -z "$reg" ] && [ -n "${NPM_CONFIG_USERCONFIG:-}" ] && [ -f "$NPM_CONFIG_USERCONFIG" ]; then
+      reg=$(sed -n 's/^[[:space:]]*registry[[:space:]]*=[[:space:]]*//p' "$NPM_CONFIG_USERCONFIG" | tail -n 1 | tr -d '"')
+    fi
+    if [ -n "${NPM_CONFIG_REGISTRY:-}" ]; then
+      reg="$NPM_CONFIG_REGISTRY"
+    fi
+    if [ -z "$reg" ]; then
+      reg="https://registry.npmjs.org/"
+    fi
+    printf '{"registry":"%s"}\n' "$reg"
+    ;;
+esac
+"#;
+    let script_text = body.replace("__LOG__", &log.display().to_string()).replace(
+        "__CWDLOG__",
+        &npm_cwd_log(log.parent().expect("the log has no directory"))
+            .display()
+            .to_string(),
+    );
+    fs::write(&script, script_text).expect("failed to write the fake npm");
     fs::set_permissions(&script, fs::Permissions::from_mode(0o755))
         .expect("failed to make the fake npm executable");
     log
@@ -263,7 +295,12 @@ fn project(root: &Path, npmrc: &str) -> PathBuf {
 }
 
 fn scan(root: &Path, project: &Path, log: &Path) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_feluda"))
+    scan_with_env(root, project, log, &[])
+}
+
+fn scan_with_env(root: &Path, project: &Path, log: &Path, envs: &[(&str, &str)]) -> Output {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_feluda"));
+    command
         .args([
             "--path",
             project.to_str().expect("path is not UTF-8"),
@@ -290,8 +327,14 @@ fn scan(root: &Path, project: &Path, log: &Path) -> Output {
         .env_remove("http_proxy")
         .env_remove("https_proxy")
         .env_remove("npm_config_registry")
-        .output()
-        .expect("failed to run feluda")
+        .env_remove("NPM_CONFIG_REGISTRY")
+        .env_remove("NPM_CONFIG_USERCONFIG")
+        .env_remove("FAKE_NPM_PREFIX_DIR")
+        .env_remove("FAKE_NPM_CONFIG_FAIL");
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    command.output().expect("failed to run feluda")
 }
 
 fn report(output: &Output) -> Vec<Value> {
@@ -469,4 +512,156 @@ fn a_version_document_without_a_license_field_falls_back_to_npm_view() {
 
     // A missing key is not the package saying it has no license.
     assert_eq!(license_of(&report(&output), "left-pad"), "WTFPL");
+}
+
+#[test]
+fn a_registry_from_the_npm_environment_is_used() {
+    let temp = tempfile::tempdir().expect("failed to create the temp directory");
+    let root = temp.path();
+    seed_caches(root);
+    let stub = Stub::start();
+    let log = fake_npm(&root.join("bin"));
+    let project = project(root, "");
+    let registry = format!("{}/", stub.url);
+
+    let output = scan_with_env(
+        root,
+        &project,
+        &log,
+        &[("NPM_CONFIG_REGISTRY", registry.as_str())],
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "feluda exited with {:?}\nstderr: {stderr}",
+        output.status.code()
+    );
+
+    assert_eq!(license_of(&report(&output), "left-pad"), "ISC");
+    assert!(
+        !npm_arguments(&log)
+            .iter()
+            .any(|args| args.starts_with("view")),
+        "npm view was asked for a registry npm config reported"
+    );
+    assert_eq!(stub.requests(), vec!["/left-pad/1.3.0".to_string()]);
+}
+
+#[test]
+fn a_registry_from_the_npm_user_config_is_used() {
+    let temp = tempfile::tempdir().expect("failed to create the temp directory");
+    let root = temp.path();
+    seed_caches(root);
+    let stub = Stub::start();
+    let log = fake_npm(&root.join("bin"));
+    let project = project(root, "");
+    let userconfig = root.join("npm-user.npmrc");
+    fs::write(&userconfig, format!("registry={}/\n", stub.url))
+        .expect("failed to write the npm user config");
+
+    let output = scan_with_env(
+        root,
+        &project,
+        &log,
+        &[(
+            "NPM_CONFIG_USERCONFIG",
+            userconfig.to_str().expect("path is not UTF-8"),
+        )],
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "feluda exited with {:?}\nstderr: {stderr}",
+        output.status.code()
+    );
+
+    assert_eq!(license_of(&report(&output), "left-pad"), "ISC");
+    assert!(
+        !npm_arguments(&log)
+            .iter()
+            .any(|args| args.starts_with("view")),
+        "npm view was asked for a registry npm config reported"
+    );
+    assert_eq!(stub.requests(), vec!["/left-pad/1.3.0".to_string()]);
+}
+
+#[test]
+fn a_workspace_member_uses_the_registry_from_the_workspace_root() {
+    let temp = tempfile::tempdir().expect("failed to create the temp directory");
+    let root = temp.path();
+    seed_caches(root);
+    let stub = Stub::start();
+    let log = fake_npm(&root.join("bin"));
+    let workspace = root.join("workspace");
+    let project = workspace.join("packages/app");
+    fs::create_dir_all(&project).expect("failed to create the workspace member");
+    fs::write(
+        workspace.join("package.json"),
+        r#"{"name":"fixture-workspace","private":true,"workspaces":["packages/*"]}"#,
+    )
+    .expect("failed to write the workspace package.json");
+    fs::write(
+        workspace.join(".npmrc"),
+        format!("registry={}/\n", stub.url),
+    )
+    .expect("failed to write the workspace .npmrc");
+    fs::write(project.join("package.json"), PACKAGE_JSON).expect("failed to write package.json");
+    fs::write(project.join("package-lock.json"), PACKAGE_LOCK)
+        .expect("failed to write package-lock.json");
+    // If feluda reads the config inside the member instead of the `npm prefix` directory, this
+    // unreachable registry makes it fall back instead of passing on the workspace root's .npmrc.
+    fs::write(project.join(".npmrc"), "registry=http://127.0.0.1:9/\n")
+        .expect("failed to write the member .npmrc");
+
+    let output = scan_with_env(
+        root,
+        &project,
+        &log,
+        &[(
+            "FAKE_NPM_PREFIX_DIR",
+            workspace.to_str().expect("path is not UTF-8"),
+        )],
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "feluda exited with {:?}\nstderr: {stderr}",
+        output.status.code()
+    );
+
+    assert_eq!(license_of(&report(&output), "left-pad"), "ISC");
+    assert!(
+        !npm_arguments(&log)
+            .iter()
+            .any(|args| args.starts_with("view")),
+        "npm view was asked for a registry in the workspace root"
+    );
+    assert_eq!(stub.requests(), vec!["/left-pad/1.3.0".to_string()]);
+}
+
+#[test]
+fn a_failing_npm_config_goes_to_npm_view_without_a_registry_request() {
+    let temp = tempfile::tempdir().expect("failed to create the temp directory");
+    let root = temp.path();
+    seed_caches(root);
+    let stub = Stub::start();
+    let log = fake_npm(&root.join("bin"));
+    let project = project(root, &format!("registry={}/\n", stub.url));
+
+    let output = scan_with_env(root, &project, &log, &[("FAKE_NPM_CONFIG_FAIL", "1")]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "feluda exited with {:?}\nstderr: {stderr}",
+        output.status.code()
+    );
+
+    assert_eq!(license_of(&report(&output), "left-pad"), "WTFPL");
+    assert!(stub.requests().is_empty());
+    assert!(
+        npm_arguments(&log)
+            .iter()
+            .any(|args| args == "view left-pad@1.3.0 license --json"),
+        "npm view was not asked after npm config failed"
+    );
 }
