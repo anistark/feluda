@@ -132,3 +132,94 @@ fn julia_manifest_licenses_resolve_from_the_depot() {
         ]
     );
 }
+
+/// A package that is not installed anywhere is read from the tarball the package server serves
+/// for its tree hash, as in CI where nothing has been instantiated.
+#[test]
+fn julia_package_not_installed_is_read_from_the_package_server() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::{Arc, Mutex};
+
+    const UUID: &str = "22222222-3333-4444-5555-666666666666";
+    const TREE: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    let mut tar = tar::Builder::new(Vec::new());
+    for (path, content) in [("Project.toml", "name = \"Remote\"\n"), ("LICENSE", APACHE)] {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(content.len() as u64);
+        header.set_mode(0o644);
+        header.set_cksum();
+        tar.append_data(&mut header, path, content.as_bytes())
+            .unwrap();
+    }
+    let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    gzip.write_all(&tar.into_inner().unwrap()).unwrap();
+    let body = gzip.finish().unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let server = format!("http://{}", listener.local_addr().unwrap());
+    let requested = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&requested);
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let mut request = [0u8; 2048];
+            let read = stream.read(&mut request).unwrap_or(0);
+            let line = String::from_utf8_lossy(&request[..read])
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .to_string();
+            seen.lock().unwrap().push(line);
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            let _ = stream.write_all(&body);
+        }
+    });
+
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().join("project");
+    fs::create_dir_all(&project).unwrap();
+    fs::write(
+        project.join("Project.toml"),
+        format!("name = \"App\"\n[deps]\nRemote = \"{UUID}\"\n"),
+    )
+    .unwrap();
+    fs::write(
+        project.join("Manifest.toml"),
+        format!(
+            "julia_version = \"1.12.0\"\nmanifest_format = \"2.0\"\n\n\
+             [[deps.Remote]]\ngit-tree-sha1 = \"{TREE}\"\nuuid = \"{UUID}\"\nversion = \"1.2.3\"\n"
+        ),
+    )
+    .unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_feluda"))
+        .args(["--path"])
+        .arg(&project)
+        .args(["--language", "julia", "--json"])
+        .env("HOME", root.path())
+        .env("XDG_CACHE_HOME", root.path().join("cache"))
+        .env("JULIA_DEPOT_PATH", root.path().join("depot"))
+        .env("JULIA_PKG_SERVER", &server)
+        .env("FELUDA_CLEARLYDEFINED_ENABLED", "false")
+        .output()
+        .expect("failed to run feluda binary");
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let entries: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0]["name"], "Remote");
+    assert_eq!(entries[0]["license"], "Apache-2.0");
+    assert_eq!(
+        *requested.lock().unwrap(),
+        [format!("GET /package/{UUID}/{TREE} HTTP/1.1")]
+    );
+}

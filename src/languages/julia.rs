@@ -3,8 +3,8 @@
 //! Resolution is left to Pkg. The manifest already pins every direct and transitive package to a
 //! version and a git tree hash, so this module only reads it, finds each package where Pkg
 //! installed it in a depot, and reads the license out of that directory. Packages that are not
-//! installed fall back to their repository, taken from the manifest (`repo-url`) or from a
-//! registry in the depot.
+//! installed are read from the package server's tarball for their tree hash, then from their
+//! repository, taken from the manifest (`repo-url`) or from a registry in the depot.
 
 use rayon::prelude::*;
 use std::collections::HashMap;
@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use toml::{Table, Value};
 
+use super::JULIA_PATHS;
 use crate::config::FeludaConfig;
 use crate::debug::{log, log_error, LogLevel};
 use crate::licenses::{
@@ -31,6 +32,8 @@ struct JuliaDependency {
     path: Option<PathBuf>,
     repo_url: Option<String>,
     stdlib: bool,
+    /// The packages this entry depends on, by name and, where the manifest names it, UUID.
+    depends_on: Vec<(String, Option<String>)>,
 }
 
 pub fn analyze_julia_licenses(
@@ -47,23 +50,37 @@ pub fn analyze_julia_licenses(
     let project_dir = file_path.parent().unwrap_or(Path::new("."));
     let project = read_toml(file_path).unwrap_or_default();
 
+    // A workspace member (Julia 1.12+) shares the manifest at the workspace root.
+    let workspace_root = workspace_root(project_dir);
+    let manifest_dir = workspace_root.as_deref().unwrap_or(project_dir);
+
     let mut julia_version = None;
-    let deps = match find_manifest(project_dir) {
+    let deps = match find_manifest(manifest_dir) {
         Some(manifest) => {
             log(
                 LogLevel::Info,
                 &format!("Reading resolved Julia manifest: {}", manifest.display()),
             );
-            // A workspace manifest (Julia 1.12+) lists the project itself as a `path` entry.
-            let own_uuid = project.get("uuid").and_then(Value::as_str);
+            // A workspace manifest lists the project itself and the other members as `path`
+            // entries; they are the project's own code.
+            let mut own = workspace_uuids(manifest_dir);
+            own.extend(
+                project
+                    .get("uuid")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+            );
             let table = read_toml(&manifest).unwrap_or_default();
             julia_version = table
                 .get("julia_version")
                 .and_then(Value::as_str)
                 .map(str::to_string);
-            parse_manifest(&table, project_dir)
-                .into_iter()
-                .filter(|dep| own_uuid.is_none() || dep.uuid.as_deref() != own_uuid)
+            let mut deps = parse_manifest(&table, manifest_dir);
+            if workspace_root.is_some() {
+                deps = dependency_closure(deps, &project);
+            }
+            deps.into_iter()
+                .filter(|dep| dep.uuid.as_ref().is_none_or(|uuid| !own.contains(uuid)))
                 .collect()
         }
         None => {
@@ -169,17 +186,28 @@ fn find_manifest(project_dir: &Path) -> Option<PathBuf> {
         .ok()?
         .flatten()
         .filter_map(|entry| {
-            let file_name = entry.file_name().into_string().ok()?;
-            let version = file_name
-                .strip_prefix("JuliaManifest-v")
-                .or_else(|| file_name.strip_prefix("Manifest-v"))?
-                .strip_suffix(".toml")?;
-            let (major, minor) = version.split_once('.')?;
-            Some(((major.parse().ok()?, minor.parse().ok()?), entry.path()))
+            let version = manifest_version(entry.file_name().to_str()?)?;
+            Some((version, entry.path()))
         })
         .collect();
     versioned.sort();
     versioned.pop().map(|(_, path)| path)
+}
+
+/// Whether `file_name` is a manifest Pkg could resolve a project into.
+pub fn is_manifest_file(file_name: &str) -> bool {
+    matches!(file_name, "JuliaManifest.toml" | "Manifest.toml")
+        || manifest_version(file_name).is_some()
+}
+
+/// The Julia version a `Manifest-v1.11.toml` (or `JuliaManifest-v1.11.toml`) is for.
+fn manifest_version(file_name: &str) -> Option<(u64, u64)> {
+    let version = file_name
+        .strip_prefix("JuliaManifest-v")
+        .or_else(|| file_name.strip_prefix("Manifest-v"))?
+        .strip_suffix(".toml")?;
+    let (major, minor) = version.split_once('.')?;
+    Some((major.parse().ok()?, minor.parse().ok()?))
 }
 
 /// Every package the manifest pins, standard libraries included.
@@ -222,6 +250,23 @@ fn manifest_entry(name: &str, entry: &Table, project_dir: &Path) -> JuliaDepende
         path,
         repo_url,
         stdlib,
+        depends_on: manifest_deps(entry),
+    }
+}
+
+/// An entry's `deps`: an array of names, or a table of name to UUID when a name is ambiguous.
+fn manifest_deps(entry: &Table) -> Vec<(String, Option<String>)> {
+    match entry.get("deps") {
+        Some(Value::Array(names)) => names
+            .iter()
+            .filter_map(Value::as_str)
+            .map(|name| (name.to_string(), None))
+            .collect(),
+        Some(Value::Table(deps)) => deps
+            .iter()
+            .map(|(name, uuid)| (name.clone(), uuid.as_str().map(str::to_string)))
+            .collect(),
+        _ => Vec::new(),
     }
 }
 
@@ -240,10 +285,111 @@ fn parse_project(project: &Table) -> Vec<JuliaDependency> {
             path: None,
             repo_url: None,
             stdlib: false,
+            depends_on: Vec::new(),
         })
         .collect();
     deps.sort_by(|a, b| a.name.cmp(&b.name));
     deps
+}
+
+/// The project file in `dir`, if it has one that parses.
+fn project_in(dir: &Path) -> Option<Table> {
+    let path = JULIA_PATHS
+        .iter()
+        .map(|name| dir.join(name))
+        .find(|path| path.is_file())?;
+    fs::read_to_string(path).ok()?.parse().ok()
+}
+
+/// The root of the workspace `project_dir` belongs to, if any: the outermost parent whose project
+/// lists it, directly or through nested workspaces, under `[workspace] projects`.
+fn workspace_root(project_dir: &Path) -> Option<PathBuf> {
+    let mut member = fs::canonicalize(project_dir).ok()?;
+    let mut root = None;
+    for dir in member.clone().ancestors().skip(1) {
+        let Some(project) = project_in(dir) else {
+            continue;
+        };
+        let lists_member = project
+            .get("workspace")
+            .and_then(|workspace| workspace.get("projects"))
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter_map(|path| fs::canonicalize(dir.join(path)).ok())
+            .any(|path| path == member);
+        if lists_member {
+            member = dir.to_path_buf();
+            root = Some(member.clone());
+        }
+    }
+    root
+}
+
+/// The UUIDs of the projects in the workspace rooted at `dir`, nested workspaces included.
+fn workspace_uuids(dir: &Path) -> Vec<String> {
+    let Some(project) = project_in(dir) else {
+        return Vec::new();
+    };
+    let mut uuids: Vec<String> = project
+        .get("uuid")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .into_iter()
+        .collect();
+    for member in project
+        .get("workspace")
+        .and_then(|workspace| workspace.get("projects"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        uuids.extend(workspace_uuids(&dir.join(member)));
+    }
+    uuids
+}
+
+/// The manifest entries `project` depends on, directly or transitively. A workspace manifest
+/// holds the packages of every member, and a member scanned on its own reports only its own.
+fn dependency_closure(entries: Vec<JuliaDependency>, project: &Table) -> Vec<JuliaDependency> {
+    let mut by_name: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (index, entry) in entries.iter().enumerate() {
+        by_name.entry(&entry.name).or_default().push(index);
+    }
+    let find = |name: &str, uuid: Option<&str>| -> Vec<usize> {
+        by_name
+            .get(name)
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(|&index| uuid.is_none() || entries[index].uuid.as_deref() == uuid)
+            .collect()
+    };
+
+    let mut keep = vec![false; entries.len()];
+    let mut pending: Vec<usize> = project
+        .get("deps")
+        .and_then(Value::as_table)
+        .into_iter()
+        .flatten()
+        .flat_map(|(name, uuid)| find(name, uuid.as_str()))
+        .collect();
+    while let Some(index) = pending.pop() {
+        if std::mem::replace(&mut keep[index], true) {
+            continue;
+        }
+        for (name, uuid) in &entries[index].depends_on {
+            pending.extend(find(name, uuid.as_deref()));
+        }
+    }
+
+    entries
+        .into_iter()
+        .zip(keep)
+        .filter_map(|(entry, keep)| keep.then_some(entry))
+        .collect()
 }
 
 // =============================================================================
@@ -256,6 +402,17 @@ fn resolve_license(
     stdlib_dirs: &[PathBuf],
     no_local: bool,
 ) -> String {
+    if is_jll(&dep.name) {
+        log(
+            LogLevel::Warn,
+            &format!(
+                "{} wraps a prebuilt binary whose license is not read yet; reported as Unknown",
+                dep.name
+            ),
+        );
+        return "Unknown".to_string();
+    }
+
     if dep.stdlib {
         return stdlib_license(&dep.name, stdlib_dirs);
     }
@@ -269,6 +426,10 @@ fn resolve_license(
         }
     }
 
+    if let Some(license) = fetch_license_from_pkg_server(dep) {
+        return license;
+    }
+
     let repo = dep
         .repo_url
         .clone()
@@ -276,6 +437,12 @@ fn resolve_license(
     repo.as_deref()
         .and_then(fetch_license_from_repo)
         .unwrap_or_else(|| "Unknown".to_string())
+}
+
+/// A JLL package's own license covers only its Julia wrapper (usually MIT), not the binary it
+/// downloads, so reporting it would hide a GPL binary behind MIT.
+fn is_jll(name: &str) -> bool {
+    name.ends_with("_jll")
 }
 
 fn license_in_dir(dir: &Path) -> Option<String> {
@@ -289,16 +456,8 @@ fn license_in_dir(dir: &Path) -> Option<String> {
 /// A standard library's license, read from the Julia installation that ships it.
 ///
 /// Stdlibs maintained in their own repository carry its license file; the rest live in the Julia
-/// repository and are under Julia's MIT license. A JLL stdlib wraps a prebuilt binary whose
-/// license the installation does not ship, so it stays unresolved rather than reported as MIT.
+/// repository and are under Julia's MIT license.
 fn stdlib_license(name: &str, stdlib_dirs: &[PathBuf]) -> String {
-    if name.ends_with("_jll") {
-        log(
-            LogLevel::Warn,
-            &format!("{name} wraps a binary bundled with Julia whose license is not shipped"),
-        );
-        return "Unknown".to_string();
-    }
     match stdlib_dirs
         .iter()
         .map(|dir| dir.join(name))
@@ -593,16 +752,108 @@ fn repos_in_registry(files: &RegistryFiles) -> Vec<(String, String)> {
 }
 
 // =============================================================================
+// PACKAGE SERVER
+// =============================================================================
+
+/// The license of the exact package version the manifest pins, read from the tarball the Julia
+/// package server serves for its tree hash. This is what `Pkg.instantiate` would download, and it
+/// needs neither a registry nor the GitHub API.
+fn fetch_license_from_pkg_server(dep: &JuliaDependency) -> Option<String> {
+    let server = pkg_server(std::env::var("JULIA_PKG_SERVER").ok().as_deref())?;
+    let url = format!(
+        "{server}/package/{}/{}",
+        dep.uuid.as_deref()?,
+        dep.tree_hash.as_deref()?
+    );
+    log(LogLevel::Info, &format!("Fetching package from: {url}"));
+
+    let response = crate::http_stats::get(&url).ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    license_in_tarball(flate2::read::GzDecoder::new(response))
+}
+
+/// The server Pkg would use: `JULIA_PKG_SERVER` as Pkg reads it, where an empty value turns the
+/// server off and a bare host means HTTPS.
+fn pkg_server(setting: Option<&str>) -> Option<String> {
+    let server = match setting.map(str::trim) {
+        None => "https://pkg.julialang.org",
+        Some("") => return None,
+        Some(server) => server,
+    };
+    let server = server.trim_end_matches('/');
+    Some(if server.contains("://") {
+        server.to_string()
+    } else {
+        format!("https://{server}")
+    })
+}
+
+/// Detects the license from the license files at the top of a package tarball, extracted into a
+/// temporary directory so they go through the same detection as an installed package.
+fn license_in_tarball(reader: impl Read) -> Option<String> {
+    const MAX_LICENSE_SIZE: u64 = 1 << 20;
+
+    let dir = tempfile::TempDir::new().ok()?;
+    let mut archive = tar::Archive::new(reader);
+    for entry in archive.entries().ok()? {
+        let Ok(mut entry) = entry else { break };
+        if !entry.header().entry_type().is_file() || entry.size() > MAX_LICENSE_SIZE {
+            continue;
+        }
+        let Ok(path) = entry.path().map(|path| path.into_owned()) else {
+            continue;
+        };
+        let mut components = path
+            .components()
+            .filter(|c| *c != std::path::Component::CurDir);
+        let (Some(std::path::Component::Normal(name)), None) =
+            (components.next(), components.next())
+        else {
+            continue;
+        };
+        let upper = name.to_string_lossy().to_ascii_uppercase();
+        if !["LICENSE", "LICENCE", "COPYING"]
+            .iter()
+            .any(|prefix| upper.starts_with(prefix))
+        {
+            continue;
+        }
+        let mut content = Vec::new();
+        if entry.read_to_end(&mut content).is_err() {
+            break;
+        }
+        fs::write(dir.path().join(name), content).ok()?;
+    }
+    license_in_dir(dir.path())
+}
+
+// =============================================================================
 // REPOSITORY LOOKUP
 // =============================================================================
 
+/// GitHub answers a used up rate limit with 403 (or 429) and no requests left.
+fn is_rate_limited(status: reqwest::StatusCode, headers: &reqwest::header::HeaderMap) -> bool {
+    status == reqwest::StatusCode::TOO_MANY_REQUESTS
+        || (status == reqwest::StatusCode::FORBIDDEN
+            && headers
+                .get("x-ratelimit-remaining")
+                .and_then(|value| value.to_str().ok())
+                == Some("0"))
+}
+
 /// The SPDX id GitHub detected for the repository's default branch.
 fn fetch_license_from_repo(repo_url: &str) -> Option<String> {
+    static CLIENT: OnceLock<Option<reqwest::blocking::Client>> = OnceLock::new();
+
     let (owner, repo) = github_owner_repo(repo_url)?;
     let url = format!("https://api.github.com/repos/{owner}/{repo}/license");
     log(LogLevel::Info, &format!("Fetching license from: {url}"));
 
-    let client = crate::http_stats::client_builder().build().ok()?;
+    let client = CLIENT
+        .get_or_init(|| crate::http_stats::client_builder().build().ok())
+        .as_ref()?;
     let response = crate::http_stats::send(&url, || {
         let mut request = client
             .get(&url)
@@ -613,7 +864,17 @@ fn fetch_license_from_repo(repo_url: &str) -> Option<String> {
         request.send()
     })
     .ok()?;
-    if !response.status().is_success() {
+    let status = response.status();
+    if is_rate_limited(status, response.headers()) {
+        static WARNED: std::sync::Once = std::sync::Once::new();
+        WARNED.call_once(|| {
+            eprintln!(
+                "⚠️ GitHub's API rate limit is used up; Julia packages looked up there read Unknown. Pass --github-token or set GITHUB_TOKEN to raise it."
+            );
+        });
+        return None;
+    }
+    if !status.is_success() {
         return None;
     }
 
@@ -799,6 +1060,7 @@ JSON = "682c06a0-de6a-54ab-a142-c8b1cf79cde6"
             path: None,
             repo_url: None,
             stdlib: false,
+            depends_on: Vec::new(),
         };
         let dir = depot
             .path()
@@ -929,6 +1191,7 @@ JSON = "682c06a0-de6a-54ab-a142-c8b1cf79cde6"
             path: Some(dir.path().to_path_buf()),
             repo_url: None,
             stdlib: false,
+            depends_on: Vec::new(),
         };
         assert_eq!(resolve_license(&dep, &[], &[], false), "MIT");
     }
@@ -948,7 +1211,6 @@ JSON = "682c06a0-de6a-54ab-a142-c8b1cf79cde6"
 
         assert_eq!(stdlib_license("Dates", &dirs), "MIT");
         assert_eq!(stdlib_license("SparseArrays", &dirs), "Apache-2.0");
-        assert_eq!(stdlib_license("SuiteSparse_jll", &dirs), "Unknown");
         assert_eq!(stdlib_license("Missing", &dirs), "Unknown");
         assert_eq!(stdlib_license("Dates", &[]), "Unknown");
     }
@@ -979,6 +1241,141 @@ JSON = "682c06a0-de6a-54ab-a142-c8b1cf79cde6"
             assert_eq!(found.len(), 2);
             assert!(found[0].ends_with(first), "{version}: {found:?}");
         }
+    }
+
+    const MIT_TEXT: &str = "Permission is hereby granted, free of charge, to any person \
+        obtaining a copy of this software and associated documentation files (the \"Software\"), \
+        to deal in the Software without restriction, including without limitation the rights to \
+        use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the \
+        Software, and to permit persons to whom the Software is furnished to do so, subject to \
+        the following conditions:\n\nThe above copyright notice and this permission notice shall \
+        be included in all copies or substantial portions of the Software.\n";
+
+    fn dep(name: &str, uuid: &str, depends_on: &[&str]) -> JuliaDependency {
+        JuliaDependency {
+            name: name.to_string(),
+            uuid: Some(uuid.to_string()),
+            version: "1.0.0".to_string(),
+            tree_hash: None,
+            path: None,
+            repo_url: None,
+            stdlib: false,
+            depends_on: depends_on.iter().map(|d| (d.to_string(), None)).collect(),
+        }
+    }
+
+    #[test]
+    fn jll_is_unknown_even_with_an_installed_wrapper_license() {
+        let dir = TempDir::new().unwrap();
+        fs::write(dir.path().join("LICENSE"), MIT_TEXT).unwrap();
+        let mut jll = dep("FFTW_jll", "f5851436-0d7a-5f13-b9de-f02708fd171a", &[]);
+        jll.path = Some(dir.path().to_path_buf());
+        assert_eq!(resolve_license(&jll, &[], &[], false), "Unknown");
+
+        let mut stdlib_jll = dep(
+            "SuiteSparse_jll",
+            "bea87d4a-7f5b-5778-9afe-8cc45184846c",
+            &[],
+        );
+        stdlib_jll.stdlib = true;
+        assert_eq!(resolve_license(&stdlib_jll, &[], &[], false), "Unknown");
+    }
+
+    #[test]
+    fn pkg_server_follows_julia_pkg_server() {
+        assert_eq!(
+            pkg_server(None).as_deref(),
+            Some("https://pkg.julialang.org")
+        );
+        assert_eq!(pkg_server(Some("")), None);
+        assert_eq!(
+            pkg_server(Some("mirror.example.org/")).as_deref(),
+            Some("https://mirror.example.org")
+        );
+        assert_eq!(
+            pkg_server(Some("http://localhost:8000")).as_deref(),
+            Some("http://localhost:8000")
+        );
+    }
+
+    fn tarball(files: &[(&str, &str)]) -> Vec<u8> {
+        let mut builder = tar::Builder::new(Vec::new());
+        for (path, content) in files {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(content.len() as u64);
+            header.set_mode(0o644);
+            header.set_cksum();
+            builder
+                .append_data(&mut header, path, content.as_bytes())
+                .unwrap();
+        }
+        builder.into_inner().unwrap()
+    }
+
+    #[test]
+    fn reads_the_license_at_the_top_of_a_package_tarball() {
+        let bytes = tarball(&[
+            ("Project.toml", "name = \"X\"\n"),
+            ("docs/LICENSE", "All rights reserved.\n"),
+            ("./LICENSE.md", MIT_TEXT),
+        ]);
+        assert_eq!(license_in_tarball(bytes.as_slice()).as_deref(), Some("MIT"));
+
+        let bytes = tarball(&[("src/X.jl", "module X end\n"), ("deps/COPYING", MIT_TEXT)]);
+        assert_eq!(license_in_tarball(bytes.as_slice()), None);
+    }
+
+    #[test]
+    fn workspace_member_reads_only_its_own_dependencies() {
+        let root = TempDir::new().unwrap();
+        fs::create_dir_all(root.path().join("lib/Sub")).unwrap();
+        fs::write(
+            root.path().join("Project.toml"),
+            "name = \"Root\"\nuuid = \"00000000-0000-0000-0000-000000000001\"\n\
+             [workspace]\nprojects = [\"lib/Sub\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            root.path().join("lib/Sub/Project.toml"),
+            "name = \"Sub\"\nuuid = \"00000000-0000-0000-0000-000000000002\"\n\
+             [deps]\nA = \"00000000-0000-0000-0000-00000000000a\"\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            workspace_root(&root.path().join("lib/Sub")),
+            Some(fs::canonicalize(root.path()).unwrap())
+        );
+        assert_eq!(workspace_root(root.path()), None);
+        assert_eq!(
+            workspace_uuids(root.path()),
+            [
+                "00000000-0000-0000-0000-000000000001",
+                "00000000-0000-0000-0000-000000000002"
+            ]
+        );
+
+        let entries = vec![
+            dep("A", "00000000-0000-0000-0000-00000000000a", &["B"]),
+            dep("B", "00000000-0000-0000-0000-00000000000b", &[]),
+            dep("C", "00000000-0000-0000-0000-00000000000c", &[]),
+        ];
+        let project = project_in(&root.path().join("lib/Sub")).unwrap();
+        let names: Vec<String> = dependency_closure(entries, &project)
+            .into_iter()
+            .map(|dep| dep.name)
+            .collect();
+        assert_eq!(names, ["A", "B"]);
+    }
+
+    #[test]
+    fn recognises_manifest_file_names() {
+        assert!(is_manifest_file("Manifest.toml"));
+        assert!(is_manifest_file("JuliaManifest.toml"));
+        assert!(is_manifest_file("Manifest-v1.11.toml"));
+        assert!(is_manifest_file("JuliaManifest-v1.12.toml"));
+        assert!(!is_manifest_file("Manifest-v1.toml"));
+        assert!(!is_manifest_file("Project.toml"));
     }
 
     #[test]

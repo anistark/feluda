@@ -15,19 +15,24 @@ for Julia packages.
 - `Manifest.toml` — the environment Pkg resolved, with every direct and
   transitive package at an exact version and git tree hash
 
-Feluda does not resolve Julia dependencies itself. It reads `Manifest.toml`,
-finds each package where Pkg installed it (`~/.julia/packages`, or the depots
-in `JULIA_DEPOT_PATH`) and reads the license file there.
+Feluda does not resolve Julia dependencies itself. It reads `Manifest.toml`
+(for a workspace member, the one at the workspace root), finds each package
+where Pkg installed it (`~/.julia/packages`, or the depots in
+`JULIA_DEPOT_PATH`) and reads the license file there.
+
+A package that is not installed is read from the tarball the Julia package
+server (`JULIA_PKG_SERVER`, `https://pkg.julialang.org` by default) serves for
+the exact tree hash in the manifest, which is what `Pkg.instantiate` would
+download. A package the server does not have falls back to its repository,
+taken from the manifest (`repo-url`) or from a registry in the depot.
 
 Standard libraries are reported too. Their license is read from the Julia
 installation (`JULIA_BINDIR`, the `julia` on `PATH`, or juliaup's installs);
-a stdlib without its own license file is part of Julia and MIT. JLL stdlibs
-(`OpenBLAS_jll`, `SuiteSparse_jll`, ...) wrap prebuilt binaries whose licenses
-Julia does not ship, so they are reported as `Unknown`. The licenses of JLL
-binaries are not scanned yet.
+a stdlib without its own license file is part of Julia and MIT.
 
-A package that is not installed is looked up through its repository, taken
-from the manifest (`repo-url`) or from a registry in the depot.
+JLL packages (`FFTW_jll`, `OpenBLAS_jll`, ...) are reported as `Unknown`.
+Their own license covers only the Julia wrapper, usually MIT, while the
+prebuilt binary they install can be under another license, GPL included.
 
 ## Testing with Feluda
 
