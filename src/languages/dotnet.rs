@@ -204,6 +204,7 @@ fn parse_csproj_file(csproj_path: &str) -> Result<Vec<NuGetPackage>, String> {
         LogLevel::Info,
         &format!("Parsing .csproj file: {csproj_path}"),
     );
+    crate::unreadable::check(Path::new(csproj_path));
 
     let content =
         fs::read_to_string(csproj_path).map_err(|e| format!("Failed to read .csproj file: {e}"))?;

@@ -238,6 +238,8 @@ pub fn handle_sbom_command(
         (None, None) => {
             let mut analyzed_data = parse_root(&path, None, false, false)
                 .map_err(|e| FeludaError::Parser(format!("Failed to parse dependencies: {e}")))?;
+            // An SBOM that is missing a project looks complete to whoever receives it.
+            crate::unreadable::ensure_none()?;
             crate::clearlydefined::resolve_unknown_licenses(&mut analyzed_data, false);
             analyzed_data
         }

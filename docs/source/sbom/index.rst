@@ -48,6 +48,8 @@ Feluda creates ``SPDX`` and ``CycloneDX`` JSON files with metadata, license data
 
 Feluda drops files like ``sbom-output/spdx.json`` and ``sbom-output/cyclonedx.json`` so CI can upload them together.
 
+If a manifest or lockfile can't be read, Feluda names it on stderr, writes no SBOM and exits non-zero.
+
 ----
 
 Choosing the Right Format

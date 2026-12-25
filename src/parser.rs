@@ -14,6 +14,7 @@ use crate::languages::{
 use crate::licenses::{
     detect_project_license, is_license_compatible, LicenseCompatibility, LicenseInfo,
 };
+use crate::unreadable;
 use cargo_metadata::MetadataCommand;
 use rayon::prelude::*;
 use std::path::{Path, PathBuf};
@@ -293,6 +294,7 @@ pub fn parse_root_with_config(
         log(LogLevel::Info, &format!("Filtering by language: {lang}"));
     }
 
+    unreadable::reset();
     let project_roots = find_project_roots(&root_path)?;
 
     if project_roots.is_empty() {
@@ -350,6 +352,9 @@ pub fn parse_root_with_config(
         })
         .flatten()
         .collect();
+
+    // Printed here rather than where it happens, so the lines don't land inside a spinner's.
+    unreadable::report();
 
     log(
         LogLevel::Info,
@@ -481,6 +486,8 @@ fn parse_dependencies(
                             LogLevel::Error,
                             &format!("Failed to fetch cargo metadata: {err}"),
                         );
+                        // Nothing else lists a Rust project's dependencies.
+                        unreadable::record(&project_path, cargo_metadata_reason(&err));
                         Vec::new()
                     }
                 }
@@ -491,6 +498,7 @@ fn parse_dependencies(
                     LogLevel::Info,
                     &format!("Parsing Node.js project: {}", project_path.display()),
                 );
+                unreadable::check(&project_path);
 
                 indicator.update_progress("analyzing package.json");
 
@@ -513,6 +521,7 @@ fn parse_dependencies(
                         LogLevel::Info,
                         &format!("Parsing Go workspace: {}", go_work_path.display()),
                     );
+                    unreadable::check(&go_work_path);
                     indicator.update_progress("analyzing go.work");
 
                     let deps =
@@ -525,6 +534,7 @@ fn parse_dependencies(
                         LogLevel::Info,
                         &format!("Parsing Go project: {}", project_path.display()),
                     );
+                    unreadable::check(&project_path);
 
                     indicator.update_progress("analyzing go.mod");
 
@@ -549,6 +559,7 @@ fn parse_dependencies(
                         LogLevel::Info,
                         &format!("Parsing Python project: {}", project_path.display()),
                     );
+                    unreadable::check(&project_path);
 
                     indicator.update_progress(&format!("analyzing {python_package_file}"));
 
@@ -577,6 +588,7 @@ fn parse_dependencies(
                         LogLevel::Info,
                         &format!("Parsing C project: {}", project_path.display()),
                     );
+                    unreadable::check(&project_path);
 
                     indicator.update_progress(&format!("analyzing {c_build_file}"));
 
@@ -605,6 +617,7 @@ fn parse_dependencies(
                         LogLevel::Info,
                         &format!("Parsing C++ project: {}", project_path.display()),
                     );
+                    unreadable::check(&project_path);
 
                     indicator.update_progress(&format!("analyzing {cpp_build_file}"));
 
@@ -633,6 +646,7 @@ fn parse_dependencies(
                         LogLevel::Info,
                         &format!("Parsing Java project: {}", project_path.display()),
                     );
+                    unreadable::check(&project_path);
 
                     indicator.update_progress(&format!("analyzing {java_build_file}"));
 
@@ -661,6 +675,7 @@ fn parse_dependencies(
                         LogLevel::Info,
                         &format!("Parsing .NET project: {}", project_path.display()),
                     );
+                    unreadable::check(&project_path);
 
                     indicator.update_progress(&format!("analyzing {dotnet_project_file}"));
 
@@ -689,6 +704,7 @@ fn parse_dependencies(
                         LogLevel::Info,
                         &format!("Parsing R project: {}", project_path.display()),
                     );
+                    unreadable::check(&project_path);
 
                     indicator.update_progress(&format!("analyzing {r_package_file}"));
 
@@ -717,6 +733,7 @@ fn parse_dependencies(
                         LogLevel::Info,
                         &format!("Parsing Ruby project: {}", project_path.display()),
                     );
+                    unreadable::check(&project_path);
 
                     indicator.update_progress(&format!("analyzing {ruby_file}"));
 
@@ -742,6 +759,17 @@ fn parse_dependencies(
     });
 
     Ok(licenses)
+}
+
+/// Why `cargo metadata` failed. Cargo may print progress and warnings before the error itself.
+fn cargo_metadata_reason(err: &cargo_metadata::Error) -> String {
+    match err {
+        cargo_metadata::Error::CargoMetadata { stderr } => stderr
+            .split_once("error: ")
+            .map_or(stderr.as_str(), |(_, reason)| reason)
+            .to_string(),
+        other => other.to_string(),
+    }
 }
 
 /// `MetadataCommand::exec`, run with the command deadline: `cargo metadata` may fetch the registry
@@ -1010,6 +1038,20 @@ mod tests {
         assert!(result.is_ok());
         let licenses = result.unwrap();
         assert!(licenses.is_empty());
+    }
+
+    #[test]
+    fn test_cargo_metadata_reason_skips_what_cargo_printed_before_the_error() {
+        let failed = |stderr: &str| cargo_metadata::Error::CargoMetadata {
+            stderr: stderr.to_string(),
+        };
+        assert_eq!(
+            cargo_metadata_reason(&failed(
+                "    Updating crates.io index\nwarning: unused key\nerror: no targets\nmore\n"
+            )),
+            "no targets\nmore\n"
+        );
+        assert_eq!(cargo_metadata_reason(&failed("killed")), "killed");
     }
 
     #[test]

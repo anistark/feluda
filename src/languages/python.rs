@@ -148,6 +148,7 @@ pub fn analyze_python_licenses(package_file_path: &str, config: &FeludaConfig) -
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from("."));
+        crate::unreadable::check(&project_root.join("uv.lock"));
         let attribution = build_uv_workspace_attribution(&project_root, package_file_path);
         if !attribution.is_empty() {
             log(
@@ -180,6 +181,7 @@ pub fn analyze_python_licenses(package_file_path: &str, config: &FeludaConfig) -
                             if !member_pyproject.exists() {
                                 continue;
                             }
+                            crate::unreadable::check(&member_pyproject);
                             if let Ok(c) = fs::read_to_string(&member_pyproject) {
                                 if let Ok(member_toml) = toml::from_str::<TomlValue>(&c) {
                                     let extra = extract_pep508_deps_from_toml(&member_toml);
