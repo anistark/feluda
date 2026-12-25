@@ -247,6 +247,10 @@ mod tests {
     fn sh(script: &str) -> Command {
         let mut command = Command::new("sh");
         command.args(["-c", script]);
+        // Other tests (config.rs) move the process into a temp dir that is deleted when they end.
+        // A child started from a deleted cwd gets bash's `shell-init: ... getcwd` line on stderr,
+        // so give it a directory that always exists.
+        command.current_dir(env!("CARGO_MANIFEST_DIR"));
         command
     }
 
