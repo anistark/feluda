@@ -48,6 +48,8 @@ pub enum Ecosystem {
     Cran,
     /// C/C++ packages declared through Conan.
     Conan,
+    /// Julia packages (`Project.toml`, `Manifest.toml`).
+    Julia,
     /// Debian and derivatives (`dpkg`), cataloged by [`crate::filesystem`].
     Deb,
     /// RPM-based distributions, cataloged by [`crate::filesystem`].
@@ -77,6 +79,7 @@ impl Ecosystem {
             "nuget" => Ecosystem::Nuget,
             "cran" => Ecosystem::Cran,
             "conan" => Ecosystem::Conan,
+            "julia" => Ecosystem::Julia,
             "deb" => Ecosystem::Deb,
             "rpm" => Ecosystem::Rpm,
             "apk" => Ecosystem::Apk,
@@ -98,6 +101,7 @@ impl Ecosystem {
             Ecosystem::Nuget => "nuget",
             Ecosystem::Cran => "cran",
             Ecosystem::Conan => "conan",
+            Ecosystem::Julia => "julia",
             Ecosystem::Deb => "deb",
             Ecosystem::Rpm => "rpm",
             Ecosystem::Apk => "apk",

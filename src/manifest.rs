@@ -53,7 +53,9 @@ const PRUNED_DIRS: &[&str] = &["node_modules", ".git", "target", "vendor", ".ven
 pub fn classify(file_name: &str) -> Option<DepFileKind> {
     if Language::from_file_name(file_name).is_some() {
         Some(DepFileKind::Manifest)
-    } else if LOCK_FILES.contains(&file_name) {
+    } else if LOCK_FILES.contains(&file_name)
+        || crate::languages::julia::is_manifest_file(file_name)
+    {
         Some(DepFileKind::Lock)
     } else {
         None
@@ -143,6 +145,10 @@ mod tests {
         assert_eq!(classify("package-lock.json"), Some(DepFileKind::Lock));
         assert_eq!(classify("go.sum"), Some(DepFileKind::Lock));
         assert_eq!(classify("uv.lock"), Some(DepFileKind::Lock));
+        assert_eq!(classify("Manifest.toml"), Some(DepFileKind::Lock));
+        assert_eq!(classify("JuliaManifest.toml"), Some(DepFileKind::Lock));
+        assert_eq!(classify("Manifest-v1.11.toml"), Some(DepFileKind::Lock));
+        assert_eq!(classify("Manifest-v1.toml"), None);
     }
 
     #[test]

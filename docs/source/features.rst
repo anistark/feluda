@@ -75,7 +75,7 @@ some other way, and that is exactly the code nobody audits.
       :link: supported-languages
       :link-type: doc
 
-      Rust, Go, Python, JavaScript, TypeScript, Node, Java, C, C++, R, .NET, and Ruby.
+      Rust, Go, Python, JavaScript, TypeScript, Node, Java, C, C++, R, .NET, Ruby, and Julia.
       Manifests and lock files both, so transitive dependencies are not a blind spot.
 
    .. grid-item-card:: :iconify:`lucide:scan-eye` Code that arrived another way
