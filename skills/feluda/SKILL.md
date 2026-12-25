@@ -166,6 +166,10 @@ machine full of packages never reads as a clean scan.
 
 Parse the exit code from `FELUDA_EXIT:N`.
 
+If the output has a line starting with `❌ Could not read dependencies from`, the
+check is incomplete, whatever the exit code. Name the file and the reason, and
+don't report an all clear.
+
 ### Exit 0 — all clear
 
 > ✓ feluda: no restrictive licenses found.

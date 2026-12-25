@@ -501,6 +501,8 @@ fn try_all_dependency_detection_methods(
     project_root: &Path,
     package_json_path: &str,
 ) -> HashMap<String, String> {
+    // Also called for every workspace member, whose package.json nothing else looks at first.
+    crate::unreadable::check(Path::new(package_json_path));
     let mut all_deps = HashMap::new();
 
     // pnpm
@@ -1120,7 +1122,9 @@ fn pnpm_importer_name(project_root: &Path, importer_path: &str) -> String {
 /// which describe what a project asked for rather than what was installed. Workspace members
 /// linked with `link:` are never in `packages`, so they are not reported as dependencies.
 fn read_pnpm_lockfile(project_root: &Path) -> Result<Vec<(String, String)>, String> {
-    let lockfile = load_pnpm_lockfile(project_root)?;
+    let lockfile = load_pnpm_lockfile(project_root).inspect_err(|e| {
+        crate::unreadable::record(&project_root.join("pnpm-lock.yaml"), e);
+    })?;
 
     let grammar = PnpmKeyGrammar::for_lockfile_version(lockfile.get("lockfileVersion"));
 
@@ -1232,6 +1236,7 @@ fn parse_yarn_lockfile(project_root: &Path) -> Option<HashMap<String, String>> {
     }
 
     log(LogLevel::Info, "Parsing yarn.lock");
+    crate::unreadable::check(&lockfile_path);
 
     if let Ok(content) = fs::read_to_string(&lockfile_path) {
         let mut deps = HashMap::new();
@@ -1302,9 +1307,11 @@ fn parse_npm_lockfile(project_root: &Path) -> Option<HashMap<String, String>> {
             );
             Some(deps)
         } else {
+            crate::unreadable::check(&lockfile_path);
             None
         }
     } else {
+        crate::unreadable::check(&lockfile_path);
         None
     }
 }

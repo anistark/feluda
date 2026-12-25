@@ -1,0 +1,329 @@
+//! A manifest or lockfile that can't be read is named on stderr and fails a gated run (#326).
+//!
+//! The report alone can't tell a broken project from one without dependencies, so these tests look
+//! at what surrounds it: the stderr line, the exit code and whether an SBOM was written. Fixtures
+//! resolve locally or declare nothing, and requests go to a port that refuses them, so no test
+//! needs the network.
+
+use std::fs;
+use std::path::Path;
+use std::process::{Command, Output};
+
+use serde_json::Value;
+
+const COULD_NOT_READ: &str = "❌ Could not read dependencies from ";
+
+const CARGO_TOML: &str = "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\nlicense = \"MIT\"\n\n[dependencies]\n";
+const PACKAGE_JSON: &str = "{\n  \"name\": \"app\",\n  \"version\": \"1.0.0\",\n  \"dependencies\": {\n    \"left-pad\": \"1.3.0\"\n  }\n}\n";
+const PYPROJECT_TOML: &str = "[project]\nname = \"app\"\nversion = \"0.1.0\"\ndependencies = [\n  \"requests==2.28.1\",\n]\n";
+const RENV_LOCK: &str = "{\n  \"R\": {\"Version\": \"4.3.0\"},\n  \"Packages\": {\n    \"digest\": {\n      \"Package\": \"digest\",\n      \"Version\": \"0.6.33\"\n    }\n  }\n}\n";
+const VCPKG_JSON: &str = "{\n  \"name\": \"app\",\n  \"dependencies\": [\n    \"fmt\"\n  ]\n}\n";
+const CSPROJ: &str = "<Project Sdk=\"Microsoft.NET.Sdk\">\n  <ItemGroup>\n    <PackageReference Include=\"Newtonsoft.Json\" Version=\"13.0.1\" />\n  </ItemGroup>\n</Project>\n";
+const POM_XML: &str = "<project>\n  <modelVersion>4.0.0</modelVersion>\n  <dependencies>\n    <dependency>\n      <groupId>junit</groupId>\n      <artifactId>junit</artifactId>\n      <version>4.13</version>\n    </dependency>\n  </dependencies>\n</project>\n";
+const GEMFILE_LOCK: &str = "GEM\n  remote: https://rubygems.org/\n  specs:\n    rake (13.0.6)\n    rspec (3.12.0)\n\nPLATFORMS\n  ruby\n\nDEPENDENCIES\n  rake\n  rspec\n\nBUNDLED WITH\n   2.4.10\n";
+
+/// Each manifest with the text one of its dependency lines starts at.
+const MANIFESTS: [(&str, &str, &str); 8] = [
+    ("Cargo.toml", CARGO_TOML, "[dependencies]"),
+    ("package.json", PACKAGE_JSON, "    \"left-pad\""),
+    ("pyproject.toml", PYPROJECT_TOML, "  \"requests"),
+    ("renv.lock", RENV_LOCK, "      \"Version\": \"0.6"),
+    ("vcpkg.json", VCPKG_JSON, "    \"fmt\""),
+    ("app.csproj", CSPROJ, "    <PackageReference"),
+    ("pom.xml", POM_XML, "      <artifactId>"),
+    ("Gemfile.lock", GEMFILE_LOCK, "    rspec (3"),
+];
+
+fn write(root: &Path, files: &[(&str, &str)]) {
+    for (name, content) in files {
+        let path = root.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, content).unwrap();
+    }
+}
+
+fn project(files: &[(&str, &str)]) -> tempfile::TempDir {
+    let temp = tempfile::tempdir().unwrap();
+    write(temp.path(), files);
+    temp
+}
+
+/// `content` with the line that starts with `line` left as an unresolved merge conflict.
+fn with_conflict(content: &str, line: &str) -> String {
+    let start = content.find(line).unwrap();
+    let end = start + content[start..].find('\n').unwrap() + 1;
+    let (before, ours, after) = (&content[..start], &content[start..end], &content[end..]);
+    format!("{before}<<<<<<< HEAD\n{ours}=======\n{ours}>>>>>>> topic\n{after}")
+}
+
+fn command(root: &Path, args: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_feluda"));
+    command
+        .env("FELUDA_CLEARLYDEFINED_ENABLED", "false")
+        .env("HTTPS_PROXY", "http://127.0.0.1:9")
+        .current_dir(root)
+        .args(args);
+    command
+}
+
+fn feluda(root: &Path, args: &[&str]) -> Output {
+    command(root, args).output().expect("failed to run feluda")
+}
+
+/// The files named on stderr, each with its reason.
+fn unread(output: &Output) -> Vec<String> {
+    String::from_utf8_lossy(&output.stderr)
+        .lines()
+        .filter_map(|line| line.strip_prefix(COULD_NOT_READ))
+        .map(str::to_string)
+        .collect()
+}
+
+/// `file` is named exactly once, whatever the flags, and only a gated run fails on it.
+fn assert_fails_on(root: &Path, file: &str) {
+    for (args, code) in [
+        (&["--json"][..], 0),
+        (&["--json", "--fail-on-restrictive"], 1),
+        (&["--json", "--fail-on-incompatible"], 1),
+    ] {
+        let output = feluda(root, args);
+        let lines = unread(&output);
+        assert_eq!(lines.len(), 1, "{file} {args:?}: {lines:?}");
+        let (path, reason) = lines[0].split_once(": ").unwrap();
+        assert!(Path::new(path).ends_with(file), "{file}: {}", lines[0]);
+        assert!(!reason.is_empty(), "{file} is named without a reason");
+        assert_eq!(output.status.code(), Some(code), "{file} {args:?}");
+    }
+}
+
+/// Nothing is named and the gates pass.
+fn assert_clean(root: &Path, file: &str) {
+    let output = feluda(
+        root,
+        &["--json", "--fail-on-restrictive", "--fail-on-incompatible"],
+    );
+    assert_eq!(unread(&output), Vec::<String>::new(), "{file}");
+    assert!(output.status.success(), "{file}: {output:?}");
+}
+
+#[test]
+fn a_manifest_with_conflict_markers_is_reported() {
+    for (name, content, line) in MANIFESTS {
+        let temp = project(&[(name, &with_conflict(content, line)), ("src/main.rs", "")]);
+        assert_fails_on(temp.path(), name);
+    }
+}
+
+/// These are read line by line, so there is no syntax error to notice a broken one by.
+#[test]
+fn a_manifest_without_a_strict_syntax_is_reported() {
+    for name in [
+        "go.mod",
+        "go.work",
+        "requirements.txt",
+        "Makefile",
+        "conanfile.txt",
+        "build.gradle",
+        "DESCRIPTION",
+        "Gemfile",
+    ] {
+        let temp = project(&[(name, "<<<<<<< HEAD\n=======\n>>>>>>> topic\n")]);
+        assert_fails_on(temp.path(), name);
+
+        fs::write(temp.path().join(name), b"caf\xe9\n").unwrap();
+        assert_fails_on(temp.path(), name);
+    }
+}
+
+#[test]
+fn a_manifest_cut_off_partway_is_reported() {
+    for (name, content, line) in MANIFESTS {
+        let cut = &content[..content.find(line).unwrap() + line.len() - 1];
+        let temp = project(&[(name, cut), ("src/main.rs", "")]);
+        assert_fails_on(temp.path(), name);
+    }
+}
+
+/// The TOML parser and cargo both explain themselves over several lines.
+#[test]
+fn a_reason_is_kept_on_one_line() {
+    for (name, content) in [
+        ("pyproject.toml", "[project\n"),
+        ("Cargo.toml", "[package\n"),
+    ] {
+        let temp = project(&[(name, content), ("src/main.rs", "")]);
+        let output = feluda(temp.path(), &["--json"]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        // A spinner may follow, which starts by clearing its line.
+        let (_, after) = stderr.split_once(COULD_NOT_READ).unwrap();
+        let reason = after.split('\x1b').next().unwrap();
+        assert_eq!(reason.lines().count(), 1, "{reason}");
+    }
+}
+
+#[test]
+fn a_rust_project_without_cargo_is_reported() {
+    let temp = project(&[
+        ("Cargo.toml", CARGO_TOML),
+        ("src/main.rs", "fn main() {}\n"),
+        ("bin/README", "nothing to run in here\n"),
+    ]);
+    let output = command(temp.path(), &["--fail-on-restrictive"])
+        .env("PATH", temp.path().join("bin"))
+        .env_remove("CARGO")
+        .output()
+        .unwrap();
+
+    let lines = unread(&output);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("Cargo.toml: failed to start `cargo metadata`"));
+    assert_eq!(output.status.code(), Some(1));
+}
+
+/// A healthy project of each language that declares no dependencies, in the shapes the checks
+/// could trip over: a byte order mark, Windows line endings, an empty file where that is valid.
+#[test]
+fn a_healthy_project_without_dependencies_passes() {
+    let csproj = "\u{feff}<Project Sdk=\"Microsoft.NET.Sdk\">\r\n</Project>\r\n";
+    let gemfile_lock = "GEM\r\n  specs:\r\n\r\nPLATFORMS\r\n  ruby\r\n\r\nDEPENDENCIES\r\n";
+    for (name, content) in [
+        ("Cargo.toml", CARGO_TOML),
+        ("package.json", "{\"name\": \"app\"}"),
+        ("go.mod", "module example.com/app\n\ngo 1.22\n"),
+        ("go.work", "go 1.22\n"),
+        ("requirements.txt", ""),
+        ("Pipfile.lock", "{}"),
+        ("pyproject.toml", ""),
+        ("Makefile", "all:\n\t@echo hi\n"),
+        ("configure.ac", "AC_INIT([app], [1.0])\n"),
+        ("vcpkg.json", "{\"name\": \"app\"}"),
+        ("conanfile.txt", "[requires]\n"),
+        ("CMakeLists.txt", "project(app)\n"),
+        ("MODULE.bazel", "module(name = \"app\")\n"),
+        ("pom.xml", "<project/>"),
+        ("build.gradle", "plugins { id 'java' }\n"),
+        ("app.csproj", csproj),
+        ("app.slnx", "<Solution/>"),
+        ("renv.lock", "{\"Packages\": {}}"),
+        ("DESCRIPTION", "Package: app\nVersion: 1.0\n"),
+        ("Gemfile.lock", gemfile_lock),
+        ("Gemfile", "source 'https://rubygems.org'\n"),
+    ] {
+        let temp = project(&[(name, content), ("src/main.rs", "fn main() {}\n")]);
+        assert_clean(temp.path(), name);
+    }
+}
+
+/// A Node project whose one dependency resolves from `node_modules`, next to a broken `renv.lock`.
+fn node_next_to_broken_r() -> tempfile::TempDir {
+    project(&[
+        ("LICENSE", "MIT License\n\nPermission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files\n"),
+        ("package.json", PACKAGE_JSON),
+        ("node_modules/left-pad/package.json", "{\"name\": \"left-pad\", \"version\": \"1.3.0\", \"license\": \"MIT\"}"),
+        ("renv.lock", &with_conflict(RENV_LOCK, "      \"Version\": \"0.6")),
+    ])
+}
+
+#[test]
+fn a_healthy_project_is_still_reported_next_to_a_broken_one() {
+    let temp = node_next_to_broken_r();
+    assert_fails_on(temp.path(), "renv.lock");
+
+    let json = feluda(temp.path(), &["--json", "--fail-on-restrictive"]);
+    let entries: Vec<Value> = serde_json::from_slice(&json.stdout).unwrap();
+    assert!(entries.iter().any(|e| e["name"] == "left-pad"));
+
+    let yaml = feluda(temp.path(), &["--yaml", "--fail-on-restrictive"]);
+    let entries: Vec<Value> = serde_yaml::from_slice(&yaml.stdout).unwrap();
+    assert!(entries.iter().any(|e| e["name"] == "left-pad"));
+
+    let args = ["--ci-format", "jenkins", "--output-file", "junit.xml"];
+    let ci = feluda(
+        temp.path(),
+        &[&args[..], &["--fail-on-restrictive"]].concat(),
+    );
+    assert_eq!(ci.status.code(), Some(1));
+    assert!(temp.path().join("junit.xml").exists());
+
+    // Only what the run was asked to scan counts.
+    let node_only = ["--language", "node", "--fail-on-restrictive"];
+    let output = feluda(temp.path(), &node_only);
+    assert_eq!(unread(&output), Vec::<String>::new());
+    assert!(output.status.success());
+}
+
+#[test]
+fn no_sbom_is_written_without_a_project_it_could_not_read() {
+    let temp = node_next_to_broken_r();
+    let files = || fs::read_dir(temp.path()).unwrap().count();
+    let before = files();
+    for args in [
+        &["sbom", "--output", "sbom"][..],
+        &["sbom", "spdx", "--output", "sbom"],
+        &["sbom", "cyclonedx", "--output", "sbom"],
+        &["sbom", "spdx"],
+    ] {
+        let output = feluda(temp.path(), args);
+        assert_eq!(unread(&output).len(), 1, "{args:?}");
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        assert!(output.stdout.is_empty(), "{args:?}: {output:?}");
+        assert_eq!(files(), before, "{args:?} wrote a file");
+    }
+
+    fs::remove_file(temp.path().join("renv.lock")).unwrap();
+    let output = feluda(temp.path(), &["sbom", "--output", "sbom"]);
+    assert!(output.status.success(), "{output:?}");
+    assert!(temp.path().join("sbom.spdx.json").exists());
+    assert!(temp.path().join("sbom.cyclonedx.json").exists());
+}
+
+#[test]
+fn a_broken_workspace_member_is_reported() {
+    let npm_root = "{\"name\": \"root\", \"workspaces\": [\"packages/*\"]}";
+    let uv_root = "[project]\nname = \"root\"\n\n[tool.uv.workspace]\nmembers = [\"packages/*\"]\n";
+    let solution = "<Solution>\n  <Project Path=\"packages/a/a.csproj\" />\n  <Project Path=\"packages/gone/gone.csproj\" />\n</Solution>\n";
+    for (root, content, member, healthy) in [
+        ("package.json", npm_root, "packages/a/package.json", "{}"),
+        ("pyproject.toml", uv_root, "packages/a/pyproject.toml", ""),
+        ("app.slnx", solution, "packages/a/a.csproj", "<Project/>"),
+        (
+            "go.work",
+            "use ./packages/a\n",
+            "packages/a/go.mod",
+            "module a\n",
+        ),
+    ] {
+        // `packages/b` is no member of anything, and `gone.csproj` is missing rather than broken.
+        let temp = project(&[(root, content), (member, healthy), ("packages/b/x", "")]);
+        assert_clean(temp.path(), root);
+
+        write(temp.path(), &[(member, "<<<<<<< HEAD\n")]);
+        assert_fails_on(temp.path(), member);
+    }
+}
+
+#[test]
+fn a_broken_lockfile_is_reported() {
+    let package_json = ("package.json", "{\"name\": \"app\"}");
+    let pyproject_toml = ("pyproject.toml", "[project]\nname = \"app\"\n");
+    for (manifest, lockfile, healthy) in [
+        (
+            package_json,
+            "package-lock.json",
+            "{\n\"packages\": {}\n}\n",
+        ),
+        (package_json, "yarn.lock", "# yarn lockfile v1\n"),
+        (package_json, "pnpm-lock.yaml", "lockfileVersion: '9.0'\n"),
+        (pyproject_toml, "uv.lock", "version = 1\n"),
+    ] {
+        let temp = project(&[manifest, (lockfile, healthy)]);
+        assert_clean(temp.path(), lockfile);
+
+        let first_line = healthy.lines().next().unwrap();
+        write(
+            temp.path(),
+            &[(lockfile, &with_conflict(healthy, first_line))],
+        );
+        assert_fails_on(temp.path(), lockfile);
+    }
+}

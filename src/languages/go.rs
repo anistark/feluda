@@ -192,6 +192,7 @@ pub fn analyze_go_workspace_licenses(
                 );
                 return None;
             }
+            crate::unreadable::check(&member_go_mod);
 
             let member_name =
                 read_go_module_name(&member_go_mod).unwrap_or_else(|| rel_dir.clone());

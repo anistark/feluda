@@ -155,6 +155,7 @@ src/
 ├── config.rs            # .feluda.toml + env var config (figment)
 ├── parser.rs            # Project discovery, language detection, parse coordination
 ├── manifest.rs          # Which files count as manifests/lockfiles, shared by scanner and watch
+├── unreadable.rs        # Manifests/lockfiles a scan could not read: stderr lines, exit code
 ├── init.rs              # `feluda init`: write .feluda.toml and .pre-commit-config.yaml
 ├── watch.rs             # `feluda watch`: re-scan when a dependency file changes
 ├── self_update.rs       # `feluda update` / `upgrade`: detect the install method, pick a release, run its tool
@@ -254,6 +255,7 @@ src/
 - **Caching.** Three files in the user cache directory (`~/Library/Caches/feluda`, `$XDG_CACHE_HOME/feluda`, `%LOCALAPPDATA%\feluda`): `github_licenses.json` for the GitHub license table (30 days), `osi_licenses.json` for the OSI approval table (30 days) and `clearlydefined.json` for ClearlyDefined answers (7 days, misses cached too). All go through the generic cache helpers in `src/cache.rs`; `feluda cache` reports all three and `--clear` removes all three. A failed OSI refresh uses a stale cache when available, otherwise the built-in approval list, emits one warning because other licenses may read `Unknown`, and writes a `retry_after` six hours out into the entry so a host that never answers costs one timeout per window, not one per run. `timestamp` is left alone (0 for the built-in list, meaning never fetched), so `feluda cache` still reports the table as stale with its real age. Every entry `opensource.org/api/licenses` returns is an approved license; its per entry `approved` flag is only true for licenses approved since 2025, so `osi_approved_from_api` does not read it.
 - **Configuration layering.** `figment` merges defaults → `.feluda.toml` → environment variables. See `src/config.rs`. The environment layer splits keys on `_`, so a new field has to be one word (`concurrency`, `definitions`, `[timeouts] connect`) to be reachable as `FELUDA_<SECTION>_<FIELD>`; `max_depth` is not reachable from the environment for this reason.
 - **Error handling.** `thiserror`-based `FeludaError` in `src/debug.rs` with `FeludaResult<T>` alias. Debug mode (`--debug`) enables verbose logging.
+- **An empty list is not proof of an empty project.** Analyzers return a plain `Vec<LicenseInfo>`, so a dependency file that can't be read is reported through `src/unreadable.rs`. `parser.rs` calls `unreadable::check(&path)` on the manifest before its analyzer runs, analyzers call it on the lockfiles and workspace members they read themselves, and `unreadable::record(&path, reason)` is for a required tool that failed with no fallback left (only `cargo metadata` today). A missing file is not a failure, and neither is a tool that failed while a fallback worked. `parse_root` prints one stderr line per file, `--fail-on-restrictive` and `--fail-on-incompatible` then exit 1, and `feluda sbom` writes nothing (#326).
 
 ---
 
@@ -526,7 +528,7 @@ feluda --debug                            # Enable debug logging
 2. Add the `Language` variant to the `Language` enum in `src/languages/mod.rs`.
 3. Add file pattern matching in `Language::from_file_name()`.
 4. Add file pattern constants if needed (e.g., `LANG_PATHS`).
-5. Wire up the parser in `src/parser.rs` (import + match arm in the scanning logic).
+5. Wire up the parser in `src/parser.rs` (import + match arm in the scanning logic, with `unreadable::check` on the manifest).
 6. Export the module in `src/languages/mod.rs`.
 7. Add a test example project in `examples/<lang>-example/`.
 8. Update `just test-examples` in `justfile`.
