@@ -208,6 +208,7 @@ fn a_healthy_project_without_dependencies_passes() {
         ("DESCRIPTION", "Package: app\nVersion: 1.0\n"),
         ("Gemfile.lock", gemfile_lock),
         ("Gemfile", "source 'https://rubygems.org'\n"),
+        ("Project.toml", "[deps]\n"),
     ] {
         let temp = project(&[(name, content), ("src/main.rs", "fn main() {}\n")]);
         assert_clean(temp.path(), name);
@@ -275,6 +276,79 @@ fn no_sbom_is_written_without_a_project_it_could_not_read() {
     assert!(output.status.success(), "{output:?}");
     assert!(temp.path().join("sbom.spdx.json").exists());
     assert!(temp.path().join("sbom.cyclonedx.json").exists());
+}
+
+#[test]
+fn a_broken_julia_file_is_reported_and_prevents_sbom() {
+    let julia_project = ("Project.toml", "[deps]\n");
+    for (file, broken) in [
+        ("Project.toml", "[deps\n"),
+        ("JuliaProject.toml", "[deps\n"),
+        ("Manifest.toml", "manifest_format = \"2.0"),
+        ("JuliaManifest.toml", "<<<<<<< HEAD\n"),
+        ("Manifest-v1.11.toml", "[[deps.Example]\n"),
+    ] {
+        let temp = project(&[julia_project]);
+        assert_clean(temp.path(), julia_project.0);
+
+        fs::write(temp.path().join(file), broken).unwrap();
+        assert_fails_on(temp.path(), file);
+
+        let output = feluda(temp.path(), &["sbom", "--output", "sbom"]);
+        let lines = unread(&output);
+        assert_eq!(lines.len(), 1, "{file}: {lines:?}");
+        let (path, _) = lines[0].split_once(": ").unwrap();
+        assert!(Path::new(path).ends_with(file));
+        assert_eq!(output.status.code(), Some(1), "{file}");
+        assert!(output.stdout.is_empty(), "{file}: {output:?}");
+        assert!(!temp.path().join("sbom.spdx.json").exists());
+        assert!(!temp.path().join("sbom.cyclonedx.json").exists());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn utf16_requirements_are_reported_only_when_uv_cannot_resolve_them() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = project(&[
+        (
+            "bin/uv",
+            "#!/bin/sh\n[ \"$*\" = 'pip compile --quiet requirements.txt' ] || exit 1\nprintf '%s\\n' 'feluda-fixture==1.0'\n",
+        ),
+        ("bin/python3", "#!/bin/sh\nprintf '%s\\n' ./site-packages\n"),
+        ("site-packages/feluda_fixture.dist-info/METADATA", "License: MIT\n"),
+    ]);
+    for tool in ["uv", "python3"] {
+        let path = temp.path().join("bin").join(tool);
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let bytes: Vec<u8> = "\u{feff}feluda-fixture==1.0\r\n"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    fs::write(temp.path().join("requirements.txt"), bytes).unwrap();
+
+    let args = ["--json", "--fail-on-restrictive", "--fail-on-incompatible"];
+    let without_uv = command(temp.path(), &args)
+        .env("PATH", temp.path())
+        .output()
+        .unwrap();
+    assert_eq!(without_uv.status.code(), Some(1));
+    let lines = unread(&without_uv);
+    assert_eq!(lines.len(), 1);
+    assert!(lines[0].contains("requirements.txt: "));
+
+    let with_uv = command(temp.path(), &args)
+        .env("PATH", temp.path().join("bin"))
+        .output()
+        .unwrap();
+    assert!(unread(&with_uv).is_empty(), "{with_uv:?}");
+    assert!(with_uv.status.success(), "{with_uv:?}");
+    let report: Vec<Value> = serde_json::from_slice(&with_uv.stdout).unwrap();
+    assert_eq!(report.len(), 1);
+    assert_eq!(report[0]["name"], "feluda-fixture");
+    assert_eq!(report[0]["license"], "MIT");
 }
 
 #[test]

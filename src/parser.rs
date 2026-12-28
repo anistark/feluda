@@ -583,7 +583,9 @@ fn parse_dependencies(
                         LogLevel::Info,
                         &format!("Parsing Python project: {}", project_path.display()),
                     );
-                    unreadable::check(&project_path);
+                    if python_package_file != "requirements.txt" {
+                        unreadable::check(&project_path);
+                    }
 
                     indicator.update_progress(&format!("analyzing {python_package_file}"));
 
@@ -757,6 +759,7 @@ fn parse_dependencies(
                         LogLevel::Info,
                         &format!("Parsing Julia project: {}", project_path.display()),
                     );
+                    unreadable::check(&project_path);
 
                     indicator.update_progress(&format!("analyzing {julia_file}"));
 

@@ -59,6 +59,7 @@ pub fn analyze_julia_licenses(
                 LogLevel::Info,
                 &format!("Reading resolved Julia manifest: {}", manifest.display()),
             );
+            crate::unreadable::check(&manifest);
             // A workspace manifest lists the project itself and the other members as `path`
             // entries; they are the project's own code.
             let mut own = workspace_uuids(workspace_root.as_deref().unwrap_or(project_dir));
