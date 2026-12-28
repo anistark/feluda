@@ -4,12 +4,13 @@ use crate::cli;
 use crate::debug::{log, log_debug, FeludaResult, LogLevel};
 use crate::languages::{
     c::analyze_c_licenses, cpp::analyze_cpp_licenses, dotnet::analyze_dotnet_licenses,
-    go::analyze_go_licenses, java::analyze_java_licenses, node::analyze_js_licenses_with_no_local,
-    python::analyze_python_licenses, r::analyze_r_licenses, ruby::analyze_ruby_licenses,
-    rust::analyze_rust_licenses_with_metadata,
+    go::analyze_go_licenses, java::analyze_java_licenses, julia::analyze_julia_licenses,
+    node::analyze_js_licenses_with_no_local, python::analyze_python_licenses,
+    r::analyze_r_licenses, ruby::analyze_ruby_licenses, rust::analyze_rust_licenses_with_metadata,
 };
 use crate::languages::{
-    Language, CPP_PATHS, C_PATHS, DOTNET_PATHS, JAVA_PATHS, PYTHON_PATHS, RUBY_PATHS, R_PATHS,
+    Language, CPP_PATHS, C_PATHS, DOTNET_PATHS, JAVA_PATHS, JULIA_PATHS, PYTHON_PATHS, RUBY_PATHS,
+    R_PATHS,
 };
 use crate::licenses::{
     detect_project_license, is_license_compatible, LicenseCompatibility, LicenseInfo,
@@ -200,6 +201,28 @@ fn check_which_java_file_exists(project_path: impl AsRef<Path>) -> Option<String
         LogLevel::Warn,
         &format!(
             "No Java project file found in: {}",
+            project_path.as_ref().display()
+        ),
+    );
+    None
+}
+
+fn check_which_julia_file_exists(project_path: impl AsRef<Path>) -> Option<String> {
+    for &path in JULIA_PATHS.iter() {
+        let full_path = Path::new(project_path.as_ref()).join(path);
+        if full_path.exists() {
+            log(
+                LogLevel::Info,
+                &format!("Found Julia project file: {}", full_path.display()),
+            );
+            return Some(path.to_string());
+        }
+    }
+
+    log(
+        LogLevel::Warn,
+        &format!(
+            "No Julia project file found in: {}",
             project_path.as_ref().display()
         ),
     );
@@ -431,6 +454,7 @@ fn matches_language(project_type: Language, language: &str) -> bool {
                 "dotnet" | ".net" | "csharp" | "c#" | "fsharp" | "f#"
             )
             | (Language::Java(_), "java" | "maven" | "gradle")
+            | (Language::Julia(_), "julia")
             | (Language::Rust(_), "rust")
             | (Language::Node(_), "node")
             | (Language::Go(_), "go")
@@ -707,6 +731,34 @@ fn parse_dependencies(
                 }
                 None => {
                     log(LogLevel::Error, "R package file not found");
+                    Vec::new()
+                }
+            },
+            Language::Julia(_) => match check_which_julia_file_exists(project_path) {
+                Some(julia_file) => {
+                    let project_path = Path::new(project_path).join(&julia_file);
+                    log(
+                        LogLevel::Info,
+                        &format!("Parsing Julia project: {}", project_path.display()),
+                    );
+
+                    indicator.update_progress(&format!("analyzing {julia_file}"));
+
+                    match project_path.to_str() {
+                        Some(path_str) => {
+                            let deps = analyze_julia_licenses(path_str, config, no_local);
+                            indicator
+                                .update_progress(&format!("found {} dependencies", deps.len()));
+                            deps
+                        }
+                        None => {
+                            log(LogLevel::Error, "Failed to convert Julia path to string");
+                            Vec::new()
+                        }
+                    }
+                }
+                None => {
+                    log(LogLevel::Error, "Julia project file not found");
                     Vec::new()
                 }
             },

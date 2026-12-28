@@ -5,6 +5,7 @@ pub mod cpp;
 pub mod dotnet;
 pub mod go;
 pub mod java;
+pub mod julia;
 pub mod node;
 pub mod python;
 pub mod r;
@@ -98,7 +99,12 @@ pub fn resolve_license_for(
         // Conan Center answers by name and version, but only for packages it hosts; every other
         // ecosystem here has no registry at all.
         Ecosystem::Conan => Some(cpp::fetch_license_from_conan_center(name, version)),
-        Ecosystem::Deb | Ecosystem::Rpm | Ecosystem::Apk | Ecosystem::Generic => None,
+        // A Julia package is identified by its UUID, which a bare name and version do not carry.
+        Ecosystem::Julia
+        | Ecosystem::Deb
+        | Ecosystem::Rpm
+        | Ecosystem::Apk
+        | Ecosystem::Generic => None,
     };
 
     // Analyzers spell a failed lookup several ways ("Unknown", "Unknown license for x: 1.0").
@@ -132,6 +138,7 @@ pub enum Language {
     Cpp(&'static [&'static str]),
     DotNet(&'static [&'static str]),
     Java(&'static [&'static str]),
+    Julia(&'static [&'static str]),
     Rust(&'static str),
     Node(&'static str),
     Go(&'static str),
@@ -155,6 +162,7 @@ impl Language {
             "configure.ac" | "configure.in" | "Makefile" => Some(Language::C(&C_PATHS[..])),
             "CMakeLists.txt" => Some(Language::Cpp(&CPP_PATHS[..])),
             "Gemfile" | "Gemfile.lock" => Some(Language::Ruby(&RUBY_PATHS[..])),
+            "JuliaProject.toml" | "Project.toml" => Some(Language::Julia(&JULIA_PATHS[..])),
             _ => {
                 if file_name.ends_with(".csproj")
                     || file_name.ends_with(".fsproj")
@@ -202,6 +210,9 @@ pub const R_PATHS: [&str; 2] = ["DESCRIPTION", "renv.lock"];
 
 /// Ruby project file patterns
 pub const RUBY_PATHS: [&str; 2] = ["Gemfile.lock", "Gemfile"];
+
+/// Julia project file patterns, in the order Pkg prefers them
+pub const JULIA_PATHS: [&str; 2] = ["JuliaProject.toml", "Project.toml"];
 
 /// .NET project file patterns
 pub const DOTNET_PATHS: [&str; 4] = [".csproj", ".fsproj", ".vbproj", ".slnx"];

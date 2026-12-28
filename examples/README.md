@@ -12,6 +12,7 @@ This directory contains example projects for all supported languages in Feluda. 
 6. C++ Example (`cpp-example/`)
 7. R Example (`r-example/`)
 8. Ruby Example (`ruby-example/`)
+9. Julia Example (`julia-example/`)
 
 ## Using Just Commands
 
@@ -51,6 +52,9 @@ feluda --path examples/r-example --verbose
 
 # Ruby project analysis (Gemfile.lock)
 feluda --path examples/ruby-example --verbose
+
+# Julia project analysis (Manifest.toml)
+feluda --path examples/julia-example --verbose
 ```
 
 ## Contributing

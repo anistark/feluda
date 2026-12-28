@@ -115,6 +115,9 @@ Feluda currently supports projects written in these ecosystems:
    * - Ruby
      - ``Gemfile.lock``, ``Gemfile``
      - Bundler; ``Gemfile.lock`` carries the full resolved transitive set, licenses from RubyGems
+   * - Julia
+     - ``Project.toml``, ``Manifest.toml``
+     - Pkg; ``Manifest.toml`` carries the resolved transitive set (a workspace member reads the manifest at the workspace root), licenses read from the installed packages in the depot (``JULIA_DEPOT_PATH``), then from the exact version on the Julia package server (``JULIA_PKG_SERVER``), then the package repository. Standard libraries are read from the Julia installation (``JULIA_BINDIR``, ``julia`` on ``PATH`` or juliaup). JLL packages are reported as ``Unknown``: their own license covers only the Julia wrapper, not the prebuilt binary
 
 ----
 
@@ -137,6 +140,7 @@ Filter scans to a specific ecosystem using the ``--language`` flag:
    feluda --language dotnet
    feluda --language r
    feluda --language ruby
+   feluda --language julia
 
 ----
 

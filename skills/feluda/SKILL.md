@@ -67,6 +67,7 @@ Trigger a full feluda scan if any of these appear:
 | PHP | `composer.json`, `composer.lock` |
 | C/C++ | `vcpkg.json`, `conanfile.txt`, `CMakeLists.txt` |
 | R | `DESCRIPTION`, `renv.lock` |
+| Julia | `Project.toml`, `Manifest.toml` |
 | Containers | `Dockerfile`, `Containerfile`, `docker-compose.yml` |
 | SBOM | `*.spdx.json`, `*.cdx.json`, `bom.json` |
 
