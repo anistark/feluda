@@ -7,7 +7,7 @@
 //! repository, taken from the manifest (`repo-url`) or from a registry in the depot.
 
 use rayon::prelude::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -50,20 +50,18 @@ pub fn analyze_julia_licenses(
     let project_dir = file_path.parent().unwrap_or(Path::new("."));
     let project = read_toml(file_path).unwrap_or_default();
 
-    // A workspace member (Julia 1.12+) shares the manifest at the workspace root.
     let workspace_root = workspace_root(project_dir);
-    let manifest_dir = workspace_root.as_deref().unwrap_or(project_dir);
 
     let mut julia_version = None;
-    let deps = match find_manifest(manifest_dir) {
-        Some(manifest) => {
+    let deps = match resolved_manifest(project_dir, workspace_root.as_deref()) {
+        Some((manifest, shared)) => {
             log(
                 LogLevel::Info,
                 &format!("Reading resolved Julia manifest: {}", manifest.display()),
             );
             // A workspace manifest lists the project itself and the other members as `path`
             // entries; they are the project's own code.
-            let mut own = workspace_uuids(manifest_dir);
+            let mut own = workspace_uuids(workspace_root.as_deref().unwrap_or(project_dir));
             own.extend(
                 project
                     .get("uuid")
@@ -75,8 +73,8 @@ pub fn analyze_julia_licenses(
                 .get("julia_version")
                 .and_then(Value::as_str)
                 .map(str::to_string);
-            let mut deps = parse_manifest(&table, manifest_dir);
-            if workspace_root.is_some() {
+            let mut deps = parse_manifest(&table, manifest.parent().unwrap_or(project_dir));
+            if shared {
                 deps = dependency_closure(deps, &project);
             }
             deps.into_iter()
@@ -192,6 +190,16 @@ fn find_manifest(project_dir: &Path) -> Option<PathBuf> {
         .collect();
     versioned.sort();
     versioned.pop().map(|(_, path)| path)
+}
+
+/// The manifest `project_dir` is resolved in, and whether it is shared with a workspace. A
+/// workspace member (Julia 1.12+) shares the manifest at the workspace root; its own is only read
+/// when the root has none.
+fn resolved_manifest(project_dir: &Path, workspace_root: Option<&Path>) -> Option<(PathBuf, bool)> {
+    workspace_root
+        .and_then(find_manifest)
+        .map(|manifest| (manifest, true))
+        .or_else(|| find_manifest(project_dir).map(|manifest| (manifest, false)))
 }
 
 /// Whether `file_name` is a manifest Pkg could resolve a project into.
@@ -329,24 +337,35 @@ fn workspace_root(project_dir: &Path) -> Option<PathBuf> {
 
 /// The UUIDs of the projects in the workspace rooted at `dir`, nested workspaces included.
 fn workspace_uuids(dir: &Path) -> Vec<String> {
-    let Some(project) = project_in(dir) else {
-        return Vec::new();
-    };
-    let mut uuids: Vec<String> = project
-        .get("uuid")
-        .and_then(Value::as_str)
-        .map(str::to_string)
-        .into_iter()
-        .collect();
-    for member in project
-        .get("workspace")
-        .and_then(|workspace| workspace.get("projects"))
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-    {
-        uuids.extend(workspace_uuids(&dir.join(member)));
+    let mut uuids = Vec::new();
+    let mut visited = HashSet::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        let Ok(dir) = fs::canonicalize(dir) else {
+            continue;
+        };
+        if !visited.insert(dir.clone()) {
+            continue;
+        }
+        let Some(project) = project_in(&dir) else {
+            continue;
+        };
+        uuids.extend(
+            project
+                .get("uuid")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+        );
+        pending.extend(
+            project
+                .get("workspace")
+                .and_then(|workspace| workspace.get("projects"))
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(|member| dir.join(member)),
+        );
     }
     uuids
 }
@@ -1366,6 +1385,55 @@ JSON = "682c06a0-de6a-54ab-a142-c8b1cf79cde6"
             .map(|dep| dep.name)
             .collect();
         assert_eq!(names, ["A", "B"]);
+    }
+
+    #[test]
+    fn workspace_member_falls_back_to_its_own_manifest() {
+        let root = TempDir::new().unwrap();
+        let docs = root.path().join("docs");
+        fs::create_dir(&docs).unwrap();
+        assert_eq!(resolved_manifest(&docs, Some(root.path())), None);
+
+        let own = docs.join("Manifest.toml");
+        fs::write(&own, "").unwrap();
+        assert_eq!(
+            resolved_manifest(&docs, Some(root.path())),
+            Some((own.clone(), false))
+        );
+        assert_eq!(resolved_manifest(&docs, None), Some((own, false)));
+
+        let shared = root.path().join("Manifest.toml");
+        fs::write(&shared, "").unwrap();
+        assert_eq!(
+            resolved_manifest(&docs, Some(root.path())),
+            Some((shared, true))
+        );
+    }
+
+    #[test]
+    fn workspace_uuids_visits_each_project_once() {
+        let root = TempDir::new().unwrap();
+        fs::create_dir(root.path().join("docs")).unwrap();
+        fs::write(
+            root.path().join("Project.toml"),
+            "uuid = \"00000000-0000-0000-0000-000000000001\"\n\
+             [workspace]\nprojects = [\".\", \".\", \"docs\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            root.path().join("docs/Project.toml"),
+            "uuid = \"00000000-0000-0000-0000-000000000002\"\n\
+             [workspace]\nprojects = [\"..\"]\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            workspace_uuids(root.path()),
+            [
+                "00000000-0000-0000-0000-000000000001",
+                "00000000-0000-0000-0000-000000000002"
+            ]
+        );
     }
 
     #[test]
