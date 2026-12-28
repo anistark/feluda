@@ -92,6 +92,8 @@ current diff or staged changes. Supported files include:
      - ``vcpkg.json``, ``conanfile.txt``, ``CMakeLists.txt``
    * - R
      - ``DESCRIPTION``, ``renv.lock``
+   * - Julia
+     - ``Project.toml``, ``Manifest.toml``
 
 Manual invocation
 ^^^^^^^^^^^^^^^^^

@@ -49,7 +49,7 @@ Or ask naturally:
 
 ## Supported ecosystems
 
-**Languages:** Rust · Node.js · Go · Python · Java (Maven/Gradle) · .NET · Ruby · PHP · C/C++ · R
+**Languages:** Rust · Node.js · Go · Python · Java (Maven/Gradle) · .NET · Ruby · PHP · C/C++ · R · Julia
 
 **OS packages, when scanning an image or a root filesystem:** Alpine apk · Debian and Ubuntu dpkg · rpm on its sqlite, ndb and Berkeley DB backends
 

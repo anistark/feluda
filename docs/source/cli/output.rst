@@ -136,6 +136,9 @@ ecosystems and is what SBOM consumers key on.
    * - R
      - ``cran``
      - ``pkg:cran/ggplot2@3.5.1``
+   * - Julia
+     - ``julia``
+     - ``pkg:julia/JSON@0.21.4?uuid=682c06a0-de6a-54ab-a142-c8b1cf79cde6``
    * - C / C++
      - ``conan``, ``generic``
      - ``pkg:conan/fmt@10.2.1``, ``pkg:generic/libz@system``

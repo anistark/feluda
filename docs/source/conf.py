@@ -6,10 +6,10 @@
 # -- Project information -----------------------------------------------------
 # https://www.sphinx-doc.org/en/master/usage/configuration.html#project-information
 
-project = 'Feluda'
-copyright = '2025, The Feluda Maintainers'
-author = 'The Feluda Maintainers'
-release = 'v1.18.0'
+project = "Feluda"
+copyright = "2025, The Feluda Maintainers"
+author = "The Feluda Maintainers"
+release = "v1.19.0"
 
 # -- General configuration ---------------------------------------------------
 # https://www.sphinx-doc.org/en/master/usage/configuration.html#general-configuration
