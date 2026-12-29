@@ -457,4 +457,17 @@ fn a_broken_central_packages_props_is_reported() {
         &shadowed.path().join("outer/inner"),
         "Directory.Packages.props",
     );
+
+    // Project references using `..` resolve to the same broken parent file and report it once.
+    let app_with_refs = "<Project Sdk=\"Microsoft.NET.Sdk\">\n  <PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup>\n  <ItemGroup>\n    <ProjectReference Include=\"..\\Lib\\Lib.csproj\" />\n    <ProjectReference Include=\"..\\Core\\Core.csproj\" />\n  </ItemGroup>\n</Project>\n";
+    let refs = project(&[
+        ("src/App/App.csproj", app_with_refs),
+        ("src/Lib/Lib.csproj", csproj),
+        ("src/Core/Core.csproj", csproj),
+        (
+            "src/Directory.Packages.props",
+            &with_conflict(props, "  <ItemGroup>"),
+        ),
+    ]);
+    assert_fails_on(&refs.path().join("src/App"), "Directory.Packages.props");
 }

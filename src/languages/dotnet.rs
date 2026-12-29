@@ -245,15 +245,10 @@ fn parse_csproj_file(csproj_path: &str) -> Result<Vec<NuGetPackage>, String> {
 }
 
 fn check_central_packages(csproj_path: &Path) {
-    let resolved = if csproj_path.is_absolute() {
-        csproj_path.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .map_or_else(|_| csproj_path.to_path_buf(), |cwd| cwd.join(csproj_path))
-    };
-    let Some(dir) = resolved.parent() else {
+    let Some(dir) = csproj_path.parent() else {
         return;
     };
+    let dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
     for ancestor in dir.ancestors() {
         let candidate = ancestor.join("Directory.Packages.props");
         if candidate.is_file() {
