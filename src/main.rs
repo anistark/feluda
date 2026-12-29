@@ -20,6 +20,7 @@ mod self_update;
 mod source_scan;
 mod spdx;
 mod table;
+mod unreadable;
 mod utils;
 mod vendor_scan;
 mod watch;
@@ -794,9 +795,17 @@ fn report_analysis(
 fn handle_check_command(config: CheckConfig) -> FeludaResult<()> {
     let (mut analyzed_data, project_license) = analyze_dependencies(&config)?;
 
+    // A file that could not be read may declare anything, so a gated run fails on it even when
+    // everything that was read is fine.
+    let complete = if config.fail_on_restrictive || config.fail_on_incompatible {
+        unreadable::ensure_none()
+    } else {
+        Ok(())
+    };
+
     if analyzed_data.is_empty() {
         log(LogLevel::Warn, "No dependencies found to analyze. Exiting.");
-        return Ok(());
+        return complete;
     }
 
     annotate_compatibility(&mut analyzed_data, &project_license, config.strict);
@@ -819,6 +828,7 @@ fn handle_check_command(config: CheckConfig) -> FeludaResult<()> {
         }
     }
 
+    complete?;
     log(LogLevel::Info, "Feluda completed successfully");
 
     Ok(())

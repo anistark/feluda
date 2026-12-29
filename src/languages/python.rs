@@ -148,6 +148,7 @@ pub fn analyze_python_licenses(package_file_path: &str, config: &FeludaConfig) -
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from("."));
+        crate::unreadable::check(&project_root.join("uv.lock"));
         let attribution = build_uv_workspace_attribution(&project_root, package_file_path);
         if !attribution.is_empty() {
             log(
@@ -180,6 +181,7 @@ pub fn analyze_python_licenses(package_file_path: &str, config: &FeludaConfig) -
                             if !member_pyproject.exists() {
                                 continue;
                             }
+                            crate::unreadable::check(&member_pyproject);
                             if let Ok(c) = fs::read_to_string(&member_pyproject) {
                                 if let Ok(member_toml) = toml::from_str::<TomlValue>(&c) {
                                     let extra = extract_pep508_deps_from_toml(&member_toml);
@@ -253,7 +255,8 @@ pub fn analyze_python_licenses(package_file_path: &str, config: &FeludaConfig) -
     } else {
         log(LogLevel::Info, "Processing requirements.txt format");
 
-        match File::open(package_file_path) {
+        let path = Path::new(package_file_path);
+        match File::open(path) {
             Ok(file) => {
                 let reader = BufReader::new(file);
                 let mut direct_deps = Vec::new();
@@ -313,6 +316,9 @@ pub fn analyze_python_licenses(package_file_path: &str, config: &FeludaConfig) -
                 );
             }
             Err(err) => {
+                if path.ends_with("requirements.txt") {
+                    crate::unreadable::check(path);
+                }
                 log_error("Failed to open requirements.txt file", &err);
             }
         }
@@ -667,19 +673,20 @@ fn resolve_python_dependencies(
         &format!("Resolving Python dependencies (including transitive up to depth {max_depth})"),
     );
 
-    // First, try using uv for complete dependency resolution
-    if let Ok(uv_deps) = resolve_with_uv(package_file_path, max_depth) {
-        if !uv_deps.is_empty() {
-            log(
-                LogLevel::Info,
-                &format!(
-                    "Resolved {} dependencies using uv (depth {})",
-                    uv_deps.len(),
-                    max_depth
-                ),
-            );
-            return uv_deps;
-        }
+    let (uv_deps, compiled) = resolve_with_uv(package_file_path, max_depth).unwrap_or_default();
+    let path = Path::new(package_file_path);
+    let needed_uv_to_decode = path.ends_with("requirements.txt")
+        && crate::unreadable::check_with_utf8_fallback(path, compiled);
+    if !uv_deps.is_empty() || needed_uv_to_decode {
+        log(
+            LogLevel::Info,
+            &format!(
+                "Resolved {} dependencies using uv (depth {})",
+                uv_deps.len(),
+                max_depth
+            ),
+        );
+        return uv_deps;
     }
 
     // Fallback to PyPI-based transitive resolution
@@ -690,11 +697,11 @@ fn resolve_python_dependencies(
     resolve_with_pypi(direct_deps, max_depth)
 }
 
-/// Try to resolve dependencies using uv tool with depth limit
+/// Resolve with uv, indicating whether it compiled the input file or used `uv.lock`.
 fn resolve_with_uv(
     package_file_path: &str,
     max_depth: u32,
-) -> Result<Vec<(String, String)>, String> {
+) -> Result<(Vec<(String, String)>, bool), String> {
     let project_dir = Path::new(package_file_path)
         .parent()
         .ok_or("Cannot determine project directory")?;
@@ -720,7 +727,7 @@ fn resolve_with_uv(
                         LogLevel::Info,
                         &format!("Resolved {} dependencies from uv.lock", deps.len()),
                     );
-                    return Ok(deps);
+                    return Ok((deps, false));
                 }
             }
         }
@@ -752,7 +759,7 @@ fn resolve_with_uv(
                     deps.len()
                 ),
             );
-            return Ok(deps);
+            return Ok((deps, true));
         }
     }
 
