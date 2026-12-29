@@ -29,7 +29,11 @@ pub struct GoPackages {
 }
 
 /// Analyze the licenses of Go dependencies
-pub fn analyze_go_licenses(go_mod_path: &str, config: &FeludaConfig) -> Vec<LicenseInfo> {
+pub fn analyze_go_licenses(
+    go_mod_path: &str,
+    config: &FeludaConfig,
+    no_local: bool,
+) -> Vec<LicenseInfo> {
     log(
         LogLevel::Info,
         &format!("Analyzing Go dependencies from: {go_mod_path}"),
@@ -50,7 +54,7 @@ pub fn analyze_go_licenses(go_mod_path: &str, config: &FeludaConfig) -> Vec<Lice
     };
 
     let all_deps = resolve_go_mod_dependencies(go_mod_path, config);
-    let licenses = lookup_go_licenses(all_deps, &known_licenses, config);
+    let licenses = lookup_go_licenses(all_deps, &known_licenses, config, no_local);
 
     log(
         LogLevel::Info,
@@ -90,9 +94,14 @@ fn lookup_go_licenses(
     deps: Vec<(String, String)>,
     known_licenses: &HashMap<String, License>,
     config: &FeludaConfig,
+    no_local: bool,
 ) -> Vec<LicenseInfo> {
     // Asked once for the whole list: `go env` is a process spawn per call.
-    let module_cache = get_gomodcache_path();
+    let module_cache = if no_local {
+        None
+    } else {
+        get_gomodcache_path()
+    };
 
     crate::languages::with_lookup_pool(config, || {
         deps.into_par_iter()
@@ -143,6 +152,7 @@ fn lookup_go_licenses(
 pub fn analyze_go_workspace_licenses(
     workspace_root: &std::path::Path,
     config: &FeludaConfig,
+    no_local: bool,
 ) -> Vec<LicenseInfo> {
     let go_work_path = workspace_root.join("go.work");
     log(
@@ -239,7 +249,7 @@ pub fn analyze_go_workspace_licenses(
     };
 
     let (deps, members): (Vec<_>, Vec<_>) = members_of.into_iter().unzip();
-    let mut result = lookup_go_licenses(deps, &known_licenses, config);
+    let mut result = lookup_go_licenses(deps, &known_licenses, config, no_local);
     for (info, members) in result.iter_mut().zip(members) {
         info.sub_project = Some(members.into_iter().collect::<Vec<_>>().join(", "));
     }
@@ -646,12 +656,14 @@ fn parse_go_module_version(module_str: &str) -> Option<(String, String)> {
 pub fn fetch_license_for_go_dependency(
     name: impl Into<String>,
     version: impl Into<String>,
+    no_local: bool,
 ) -> String {
-    fetch_license_for_go_module(
-        get_gomodcache_path().as_deref(),
-        &name.into(),
-        &version.into(),
-    )
+    let module_cache = if no_local {
+        None
+    } else {
+        get_gomodcache_path()
+    };
+    fetch_license_for_go_module(module_cache.as_deref(), &name.into(), &version.into())
 }
 
 /// [`fetch_license_for_go_dependency`] against a module cache the caller already located, so a
@@ -1057,7 +1069,7 @@ mod tests {
     #[test]
     fn test_fetch_license_for_go_dependency_error_handling() {
         // Test with invalid package name
-        let result = fetch_license_for_go_dependency("invalid/package/name", "v1.0.0");
+        let result = fetch_license_for_go_dependency("invalid/package/name", "v1.0.0", false);
         assert_eq!(result, "Unknown");
     }
 
@@ -1260,7 +1272,7 @@ use (
         let temp = tempfile::TempDir::new().unwrap();
         std::fs::write(temp.path().join("go.work"), "go 1.22\n").unwrap();
         let cfg = crate::config::FeludaConfig::default();
-        let result = analyze_go_workspace_licenses(temp.path(), &cfg);
+        let result = analyze_go_workspace_licenses(temp.path(), &cfg, false);
         assert!(result.is_empty());
     }
 }

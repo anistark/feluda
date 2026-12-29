@@ -119,7 +119,11 @@ fn parse_marker_components(marker_str: &str) -> Vec<MarkerComponent> {
 }
 
 /// Analyze the licenses of Python dependencies with transitive resolution
-pub fn analyze_python_licenses(package_file_path: &str, config: &FeludaConfig) -> Vec<LicenseInfo> {
+pub fn analyze_python_licenses(
+    package_file_path: &str,
+    config: &FeludaConfig,
+    no_local: bool,
+) -> Vec<LicenseInfo> {
     let mut licenses = Vec::new();
     log(
         LogLevel::Info,
@@ -242,6 +246,7 @@ pub fn analyze_python_licenses(package_file_path: &str, config: &FeludaConfig) -
                             &attribution,
                             &known_licenses,
                             config,
+                            no_local,
                         ));
                     }
                 }
@@ -263,6 +268,7 @@ pub fn analyze_python_licenses(package_file_path: &str, config: &FeludaConfig) -
             &HashMap::new(),
             &known_licenses,
             config,
+            no_local,
         ));
     }
 
@@ -280,9 +286,14 @@ fn lookup_python_licenses(
     attribution: &HashMap<String, BTreeSet<String>>,
     known_licenses: &HashMap<String, License>,
     config: &FeludaConfig,
+    no_local: bool,
 ) -> Vec<LicenseInfo> {
     // Listed once for the whole list: each listing spawns `python3` and `python`.
-    let site_packages = get_python_site_packages_paths();
+    let site_packages = if no_local {
+        Vec::new()
+    } else {
+        get_python_site_packages_paths()
+    };
 
     crate::languages::with_lookup_pool(config, || {
         deps.into_par_iter()
@@ -332,8 +343,13 @@ fn lookup_python_licenses(
 }
 
 /// Fetch the license for a Python dependency, trying local sources first, then PyPI
-pub fn fetch_license_for_python_dependency(name: &str, version: &str) -> String {
-    fetch_license_for_python_package(&get_python_site_packages_paths(), name, version)
+pub fn fetch_license_for_python_dependency(name: &str, version: &str, no_local: bool) -> String {
+    let site_packages = if no_local {
+        Vec::new()
+    } else {
+        get_python_site_packages_paths()
+    };
+    fetch_license_for_python_package(&site_packages, name, version)
 }
 
 /// [`fetch_license_for_python_dependency`] against site-packages directories the caller already
@@ -1299,7 +1315,7 @@ mod tests {
         .unwrap();
 
         let config = FeludaConfig::default();
-        let result = analyze_python_licenses(pyproject_toml_path.to_str().unwrap(), &config);
+        let result = analyze_python_licenses(pyproject_toml_path.to_str().unwrap(), &config, false);
         assert!(!result.is_empty());
         assert!(result.iter().any(|info| info.name == "requests"));
         assert!(result.iter().any(|info| info.name == "flask"));
@@ -1313,7 +1329,7 @@ mod tests {
         std::fs::write(&requirements_path, "").unwrap();
 
         let config = FeludaConfig::default();
-        let result = analyze_python_licenses(requirements_path.to_str().unwrap(), &config);
+        let result = analyze_python_licenses(requirements_path.to_str().unwrap(), &config, false);
         assert!(result.is_empty());
     }
 
@@ -1325,7 +1341,7 @@ mod tests {
         std::fs::write(&requirements_path, "# This is a comment\n\n").unwrap();
 
         let config = FeludaConfig::default();
-        let result = analyze_python_licenses(requirements_path.to_str().unwrap(), &config);
+        let result = analyze_python_licenses(requirements_path.to_str().unwrap(), &config, false);
         assert!(result.is_empty());
     }
 
@@ -1341,7 +1357,7 @@ mod tests {
         .unwrap();
 
         let config = FeludaConfig::default();
-        let result = analyze_python_licenses(requirements_path.to_str().unwrap(), &config);
+        let result = analyze_python_licenses(requirements_path.to_str().unwrap(), &config, false);
         // Process packages without explicit versions using transitive resolution
         assert!(!result.is_empty());
         assert!(result.iter().any(|info| info.name == "requests"));
@@ -1352,8 +1368,11 @@ mod tests {
     #[test]
     fn test_fetch_license_for_python_dependency_error_handling() {
         // Test with a definitely non-existent package
-        let result =
-            fetch_license_for_python_dependency("definitely_nonexistent_package_12345", "1.0.0");
+        let result = fetch_license_for_python_dependency(
+            "definitely_nonexistent_package_12345",
+            "1.0.0",
+            false,
+        );
         assert!(result.contains("Unknown") || result.contains("nonexistent"));
     }
 
