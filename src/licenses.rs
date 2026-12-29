@@ -1429,6 +1429,26 @@ static CANONICAL_BSD_3_NORMALIZED: LazyLock<String> =
 static CANONICAL_BSD_2_NORMALIZED: LazyLock<String> =
     LazyLock::new(|| normalize_license_body(CANONICAL_BSD_2_BODY));
 
+/// The bzip2-1.0.6 grant, from the opening line through the warranty disclaimer.
+const BZIP2_BODY: &str = "\
+Redistribution and use in source and binary forms, with or without modification, are permitted provided that the following conditions are met:
+1. Redistributions of source code must retain the above copyright notice, this list of conditions and the following disclaimer.
+2. The origin of this software must not be misrepresented; you must not claim that you wrote the original software. If you use this software in a product, an acknowledgment in the product documentation would be appreciated but is not required.
+3. Altered source versions must be plainly marked as such, and must not be misrepresented as being the original software.
+4. The name of the author may not be used to endorse or promote products derived from this software without specific prior written permission.
+THIS SOFTWARE IS PROVIDED BY THE AUTHOR ``AS IS'' AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.";
+
+/// The whole CFITSIO license file.
+const CFITSIO_TEXT: &str = "\
+Copyright (Unpublished--all rights reserved under the copyright laws of the United States), U.S. Government as represented by the Administrator of the National Aeronautics and Space Administration. No copyright is claimed in the United States under Title 17, U.S. Code.
+Permission to freely use, copy, modify, and distribute this software and its documentation without fee is hereby granted, provided that this copyright notice and disclaimer of warranty appears in all copies.
+DISCLAIMER:
+THE SOFTWARE IS PROVIDED 'AS IS' WITHOUT ANY WARRANTY OF ANY KIND, EITHER EXPRESSED, IMPLIED, OR STATUTORY, INCLUDING, BUT NOT LIMITED TO, ANY WARRANTY THAT THE SOFTWARE WILL CONFORM TO SPECIFICATIONS, ANY IMPLIED WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, AND FREEDOM FROM INFRINGEMENT, AND ANY WARRANTY THAT THE DOCUMENTATION WILL CONFORM TO THE SOFTWARE, OR ANY WARRANTY THAT THE SOFTWARE WILL BE ERROR FREE. IN NO EVENT SHALL NASA BE LIABLE FOR ANY DAMAGES, INCLUDING, BUT NOT LIMITED TO, DIRECT, INDIRECT, SPECIAL OR CONSEQUENTIAL DAMAGES, ARISING OUT OF, RESULTING FROM, OR IN ANY WAY CONNECTED WITH THIS SOFTWARE, WHETHER OR NOT BASED UPON WARRANTY, CONTRACT, TORT , OR OTHERWISE, WHETHER OR NOT INJURY WAS SUSTAINED BY PERSONS OR PROPERTY OR OTHERWISE, AND WHETHER OR NOT LOSS WAS SUSTAINED FROM, OR AROSE OUT OF THE RESULTS OF, OR USE OF, THE SOFTWARE OR SERVICES PROVIDED HEREUNDER.";
+
+static BZIP2_NORMALIZED: LazyLock<String> = LazyLock::new(|| normalize_license_body(BZIP2_BODY));
+static CFITSIO_NORMALIZED: LazyLock<String> =
+    LazyLock::new(|| normalize_license_body(CFITSIO_TEXT));
+
 /// Strip a single leading list marker (`1.`, `2)`, `*`, `-`, `•`) from an already-trimmed
 /// line. The marker must be followed by whitespace (or end the line) so a token like `2.0`
 /// is left untouched.
@@ -1563,7 +1583,11 @@ fn match_canonical_bsd(content: &str) -> Option<&'static str> {
     }
 
     // 2. The body matches a canonical template.
-    let body = normalize_license_body(&lower[start..end]);
+    //    "COPYRIGHT OWNER" is as common as "COPYRIGHT HOLDER" in the disclaimer.
+    let body = normalize_license_body(&lower[start..end]).replace(
+        "in no event shall the copyright owner or contributors",
+        "in no event shall the copyright holder or contributors",
+    );
     if matches_bsd3_template(&body) {
         return Some("BSD-3-Clause");
     }
@@ -1571,6 +1595,27 @@ fn match_canonical_bsd(content: &str) -> Option<&'static str> {
         return Some("BSD-2-Clause");
     }
     None
+}
+
+/// Detect the bzip2 and CFITSIO licenses, which name no license and resemble BSD and MIT.
+///
+/// The whole file has to be the license: a notice file that quotes one of them among others
+/// would otherwise resolve to a single permissive id.
+fn match_canonical_text(content: &str) -> Option<&'static str> {
+    let text = normalize_license_body(content);
+    if text == *CFITSIO_NORMALIZED {
+        return Some("CFITSIO");
+    }
+
+    let (preamble, trailer) = text.split_once(BZIP2_NORMALIZED.as_str())?;
+    let preamble = preamble.trim_start_matches(['-', ' ']).trim_end();
+    let trailer = trailer.trim_matches(['-', ' ']);
+    let preamble_ok = preamble.starts_with("this program, \"bzip2\", the associated library")
+        && preamble.ends_with("all rights reserved.")
+        && preamble.len() <= 200;
+    let trailer_ok =
+        trailer.is_empty() || (trailer.starts_with("julian seward,") && trailer.len() <= 100);
+    (preamble_ok && trailer_ok).then_some("bzip2-1.0.6")
 }
 
 /// The user-defined license definitions from `.feluda.toml`.
@@ -1647,7 +1692,9 @@ pub fn detect_license_from_content(content: &str) -> Option<String> {
     }
     // Fallback: a canonical BSD-2/BSD-3 text that never names "BSD" is missed by the marker
     // rules above; match it structurally against the canonical template (issue #273).
-    match_canonical_bsd(content).map(str::to_string)
+    match_canonical_bsd(content)
+        .or_else(|| match_canonical_text(content))
+        .map(str::to_string)
 }
 
 /// The standardised SPDX source-header marker (SPDX spec, Annex E).
@@ -2736,6 +2783,56 @@ mod tests {
             )
         );
         assert_eq!(detect_license_from_content(&four_clause), None);
+    }
+
+    /// A license file as its project ships it.
+    fn license_fixture(name: &str) -> String {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/licenses")
+            .join(name);
+        fs::read_to_string(path).expect("license fixture should be readable")
+    }
+
+    #[test]
+    fn test_bsd_disclaimer_naming_the_copyright_owner() {
+        let openblas = license_fixture("openblas.txt");
+        assert!(openblas.contains("THE COPYRIGHT OWNER OR CONTRIBUTORS"));
+        assert_eq!(
+            detect_license_from_content(&openblas).as_deref(),
+            Some("BSD-3-Clause")
+        );
+
+        let bsd2 = format!(
+            "Copyright (c) 2024 Example\n\n{}",
+            CANONICAL_BSD_2_BODY.replace("COPYRIGHT HOLDER OR", "COPYRIGHT OWNER OR")
+        );
+        assert_eq!(
+            detect_license_from_content(&bsd2).as_deref(),
+            Some("BSD-2-Clause")
+        );
+    }
+
+    #[test]
+    fn test_bzip2_and_cfitsio_texts() {
+        assert_eq!(
+            detect_license_from_content(&license_fixture("bzip2.txt")).as_deref(),
+            Some("bzip2-1.0.6")
+        );
+        assert_eq!(
+            detect_license_from_content(&license_fixture("cfitsio.txt")).as_deref(),
+            Some("CFITSIO")
+        );
+    }
+
+    #[test]
+    fn test_bzip2_and_cfitsio_quoted_among_other_terms_stay_unknown() {
+        for name in ["bzip2.txt", "cfitsio.txt"] {
+            let file = license_fixture(name);
+            let before = format!("This product may not be resold. It bundles:\n\n{file}");
+            assert_eq!(detect_license_from_content(&before), None);
+            let after = format!("{file}\nThis software may not be used commercially.\n");
+            assert_eq!(detect_license_from_content(&after), None);
+        }
     }
 
     #[test]
