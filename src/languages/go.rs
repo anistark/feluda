@@ -498,11 +498,11 @@ fn parse_go_mod_graph_output(output: &str, max_depth: u32) -> Vec<(String, Strin
 
             // Parse module name and version
             if let Some((from_name, from_version)) = parse_go_module_version(from) {
-                all_deps.insert(from_name.clone(), from_version);
+                keep_newest_version(&mut all_deps, from_name, from_version);
             }
 
             if let Some((to_name, to_version)) = parse_go_module_version(to) {
-                all_deps.insert(to_name.clone(), to_version);
+                keep_newest_version(&mut all_deps, to_name, to_version);
 
                 // Track edges for depth calculation
                 edges
@@ -609,6 +609,20 @@ fn parse_go_mod_graph_output(output: &str, max_depth: u32) -> Vec<(String, Strin
     );
 
     filtered_deps
+}
+
+/// Record a module version from the graph unless a newer one is already known.
+///
+/// The graph names every version some module asks for. Go builds with the highest of them
+/// (minimal version selection), so that is the one whose license counts.
+fn keep_newest_version(deps: &mut HashMap<String, String>, name: String, version: String) {
+    let parse = |v: &str| semver::Version::parse(v.strip_prefix('v').unwrap_or(v)).ok();
+    match deps.get(&name) {
+        Some(known) if parse(known) >= parse(&version) => {}
+        _ => {
+            deps.insert(name, version);
+        }
+    }
 }
 
 /// Check if a module name should be excluded from dependency analysis
@@ -1116,6 +1130,35 @@ github.com/bytedance/sonic@v1.9.1 github.com/klauspost/cpuid/v2@v2.0.9
         let dep_names: Vec<String> = deps.iter().map(|(name, _)| name.clone()).collect();
         assert!(dep_names.contains(&"github.com/gin-gonic/gin".to_string()));
         assert!(dep_names.contains(&"github.com/golang/protobuf".to_string()));
+    }
+
+    #[test]
+    fn test_parse_go_mod_graph_output_reports_the_version_go_selects() {
+        // The older versions come last, and v0.9.0 sorts after v0.21.0 as text.
+        let graph_output = "\
+example.org/app golang.org/x/text@v0.21.0
+example.org/app github.com/spf13/viper@v1.18.2
+example.org/app example.org/pseudo@v0.0.0-20240102000000-aaaaaaaaaaaa
+example.org/app example.org/old@v2.0.0+incompatible
+github.com/spf13/viper@v1.18.2 golang.org/x/text@v0.14.0
+github.com/spf13/viper@v1.18.2 golang.org/x/text@v0.9.0
+github.com/spf13/viper@v1.18.2 example.org/pseudo@v0.0.0-20230102000000-ffffffffffff
+github.com/spf13/viper@v1.18.2 example.org/old@v1.9.0
+";
+
+        let deps = parse_go_mod_graph_output(graph_output, 5);
+        let version = |name: &str| {
+            deps.iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, version)| version.as_str())
+        };
+
+        assert_eq!(version("golang.org/x/text"), Some("v0.21.0"));
+        assert_eq!(
+            version("example.org/pseudo"),
+            Some("v0.0.0-20240102000000-aaaaaaaaaaaa")
+        );
+        assert_eq!(version("example.org/old"), Some("v2.0.0+incompatible"));
     }
 
     #[test]
