@@ -83,6 +83,7 @@ pub fn analyze_julia_licenses(
                 .collect()
         }
         None => {
+            check_parent_projects(project_dir);
             log(
                 LogLevel::Warn,
                 "No Manifest.toml found; only direct dependencies are reported. \
@@ -301,13 +302,35 @@ fn parse_project(project: &Table) -> Vec<JuliaDependency> {
     deps
 }
 
-/// The project file in `dir`, if it has one that parses.
-fn project_in(dir: &Path) -> Option<Table> {
-    let path = JULIA_PATHS
+/// The project file in `dir`, if it has one.
+fn project_file(dir: &Path) -> Option<PathBuf> {
+    JULIA_PATHS
         .iter()
         .map(|name| dir.join(name))
-        .find(|path| path.is_file())?;
-    fs::read_to_string(path).ok()?.parse().ok()
+        .find(|path| path.is_file())
+}
+
+/// The project file in `dir`, if it has one that parses.
+fn project_in(dir: &Path) -> Option<Table> {
+    fs::read_to_string(project_file(dir)?).ok()?.parse().ok()
+}
+
+/// Record every broken project file above `project_dir` that has a manifest next to it.
+///
+/// A broken workspace root can't say which members it lists, so it looks like no root at all. Only
+/// call this for a project without a manifest: one that has its own doesn't need the root's.
+fn check_parent_projects(project_dir: &Path) {
+    let Ok(project_dir) = fs::canonicalize(project_dir) else {
+        return;
+    };
+    for dir in project_dir.ancestors().skip(1) {
+        if find_manifest(dir).is_none() {
+            continue;
+        }
+        if let Some(project) = project_file(dir) {
+            crate::unreadable::check(&project);
+        }
+    }
 }
 
 /// The root of the workspace `project_dir` belongs to, if any: the outermost parent whose project
