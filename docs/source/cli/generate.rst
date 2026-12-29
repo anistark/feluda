@@ -29,6 +29,8 @@ Let Feluda prompt you for which artifact to create.
 
 Feluda prompts for NOTICE or THIRD_PARTY_LICENSES and renders the chosen file in-place.
 
+If a manifest or lockfile can't be read, Feluda names it on stderr, writes no file and exits non-zero.
+
 **Interactive options:**
 
 1. ``NOTICE`` - Concise attribution summary
