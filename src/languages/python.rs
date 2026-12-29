@@ -569,20 +569,45 @@ fn read_requirements(root: &Path, compiled: bool) -> Vec<(String, String)> {
             continue;
         }
 
-        let text = match crate::unreadable::read_checked(&path) {
-            Ok(text) => text,
-            // uv pip compile also handles non-UTF-8 input, including UTF-16.
-            Err(err) if compiled && err.kind() == std::io::ErrorKind::InvalidData => continue,
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            // uv pip compile can expand variables and unescape include paths.
+            // A literal lookup may therefore fail after a successful compile.
+            Err(err) if compiled && err.kind() == std::io::ErrorKind::NotFound => continue,
             Err(err) => {
                 crate::unreadable::record(&path, err);
                 continue;
             }
         };
+        let text = match String::from_utf8(bytes) {
+            Ok(text) => text,
+            Err(_) if compiled => continue,
+            Err(err) => {
+                crate::unreadable::record(&path, err.utf8_error());
+                // Keep readable lines around non-UTF-8 comments, but don't
+                // interpret UTF-16 bytes as package names.
+                if err.as_bytes().contains(&0) {
+                    continue;
+                }
+                String::from_utf8_lossy(err.as_bytes()).into_owned()
+            }
+        };
+        if let Err(reason) = crate::unreadable::validate(&path, &text) {
+            crate::unreadable::record(&path, reason);
+            continue;
+        }
 
         for line in text.trim_start_matches('\u{feff}').lines() {
             let line = line.trim();
             if let Some(include) = requirement_include(line) {
-                pending.push(path.with_file_name(include));
+                if !include.contains("://") {
+                    pending.push(path.with_file_name(include));
+                } else if !compiled {
+                    crate::unreadable::record(
+                        &path,
+                        "could not resolve remote requirements include",
+                    );
+                }
             } else if let Some(dep) = parse_requirement_line(line) {
                 deps.push(dep);
             }
@@ -602,7 +627,7 @@ fn requirement_include(line: &str) -> Option<&str> {
         _ => value,
     };
     let path = value.trim().trim_matches(['\'', '"']);
-    (!path.is_empty() && !path.contains("://")).then_some(path)
+    (!path.is_empty()).then_some(path)
 }
 
 /// Parse a requirement line from requirements.txt supporting various formats

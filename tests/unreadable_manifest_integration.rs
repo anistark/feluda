@@ -378,14 +378,7 @@ fn a_missing_requirements_include_is_required() {
 }
 
 #[cfg(unix)]
-#[test]
-fn utf16_requirements_are_reported_only_when_uv_cannot_resolve_them() {
-    check_utf16_requirements("requirements.txt");
-    check_utf16_requirements("base.txt");
-}
-
-#[cfg(unix)]
-fn check_utf16_requirements(file: &str) {
+fn project_with_uv() -> tempfile::TempDir {
     use std::os::unix::fs::PermissionsExt;
 
     let temp = project(&[
@@ -400,6 +393,104 @@ fn check_utf16_requirements(file: &str) {
         let path = temp.path().join("bin").join(tool);
         fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
     }
+    temp
+}
+
+#[test]
+fn remote_requirements_include_without_uv_is_reported() {
+    let temp = project(&[
+        ("requirements.txt", "-r deps/base.txt\n"),
+        (
+            "deps/base.txt",
+            "--requirement=https://example.invalid/remote.txt\n",
+        ),
+    ]);
+    for (args, code) in [
+        (&["--json"][..], 0),
+        (&["--json", "--fail-on-incompatible"], 1),
+        (&["sbom", "--output", "sbom"], 1),
+    ] {
+        let output = command(temp.path(), args)
+            .env("PATH", temp.path())
+            .output()
+            .unwrap();
+        let lines = unread(&output);
+        assert_eq!(lines.len(), 1, "{args:?}: {output:?}");
+        let (path, reason) = lines[0].split_once(": ").unwrap();
+        assert!(Path::new(path).ends_with("deps/base.txt"));
+        assert!(reason.contains("remote"));
+        assert_eq!(output.status.code(), Some(code), "{args:?}");
+    }
+    assert!(!temp.path().join("sbom.spdx.json").exists());
+    assert!(!temp.path().join("sbom.cyclonedx.json").exists());
+}
+
+#[test]
+fn non_utf8_comment_does_not_hide_requirements() {
+    let temp = project(&[]);
+    fs::write(
+        temp.path().join("requirements.txt"),
+        b"# caf\xe9\nfeluda-fixture==1.0\n",
+    )
+    .unwrap();
+    let output = command(temp.path(), &["--json"])
+        .env("PATH", temp.path())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let lines = unread(&output);
+    assert_eq!(lines.len(), 1);
+    assert!(lines[0].contains("requirements.txt: "));
+    let report: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report.len(), 1);
+    assert_eq!(report[0]["name"], "feluda-fixture");
+}
+
+#[cfg(unix)]
+#[test]
+fn compiled_includes_do_not_require_a_literal_local_path() {
+    let temp = project_with_uv();
+    write(
+        temp.path(),
+        &[
+            ("deps/base.txt", "feluda-fixture==1.0\n"),
+            ("my base.txt", "feluda-fixture==1.0\n"),
+        ],
+    );
+    for include in [
+        r"${REQDIR}/base.txt",
+        r"my\ base.txt",
+        "https://example.invalid/remote.txt",
+    ] {
+        write(
+            temp.path(),
+            &[("requirements.txt", &format!("-r {include}\n"))],
+        );
+        for args in [
+            &["--json", "--fail-on-restrictive"][..],
+            &["sbom", "--output", "sbom"],
+        ] {
+            let output = command(temp.path(), args)
+                .env("PATH", temp.path().join("bin"))
+                .env("REQDIR", "deps")
+                .output()
+                .unwrap();
+            assert!(unread(&output).is_empty(), "{include}: {output:?}");
+            assert!(output.status.success(), "{include}: {output:?}");
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn utf16_requirements_are_reported_only_when_uv_cannot_resolve_them() {
+    check_utf16_requirements("requirements.txt");
+    check_utf16_requirements("base.txt");
+}
+
+#[cfg(unix)]
+fn check_utf16_requirements(file: &str) {
+    let temp = project_with_uv();
     let bytes: Vec<u8> = "\u{feff}feluda-fixture==1.0\r\n"
         .encode_utf16()
         .flat_map(u16::to_le_bytes)
