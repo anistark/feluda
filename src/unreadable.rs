@@ -41,12 +41,6 @@ pub fn record(path: &Path, reason: impl Display) {
 ///
 /// A missing file is not recorded: a solution may list a project that is not checked out.
 pub fn check(path: &Path) {
-    check_with_utf8_fallback(path, false);
-}
-
-/// Report unreadable content unless another parser decoded the file successfully.
-/// Returns whether the UTF-8 read failed and the other parser's result is needed.
-pub fn check_with_utf8_fallback(path: &Path, decoded_by_fallback: bool) -> bool {
     match fs::read_to_string(path) {
         Ok(content) => {
             if let Err(reason) = validate(path, &content) {
@@ -54,10 +48,8 @@ pub fn check_with_utf8_fallback(path: &Path, decoded_by_fallback: bool) -> bool 
             }
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-        Err(err) if err.kind() == io::ErrorKind::InvalidData && decoded_by_fallback => return true,
         Err(err) => record(path, err),
     }
-    false
 }
 
 /// Print one stderr line per recorded file.
@@ -80,7 +72,8 @@ pub fn ensure_none() -> FeludaResult<()> {
     }
 }
 
-fn validate(path: &Path, content: &str) -> Result<(), String> {
+/// Check text decoded by an analyzer against the same rules as `check`.
+pub fn validate(path: &Path, content: &str) -> Result<(), String> {
     let conflict = content
         .lines()
         .position(|line| line.starts_with("<<<<<<< ") || line.starts_with(">>>>>>> "));
