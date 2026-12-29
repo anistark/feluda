@@ -2,8 +2,6 @@ use rayon::prelude::*;
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::fs::File;
-use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -233,8 +231,11 @@ pub fn analyze_python_licenses(package_file_path: &str, config: &FeludaConfig) -
                             LogLevel::Info,
                             &format!("Using max dependency depth: {max_depth}"),
                         );
-                        let all_deps =
-                            resolve_python_dependencies(&direct_deps, package_file_path, max_depth);
+                        let all_deps = resolve_python_dependencies(
+                            Some(direct_deps),
+                            package_file_path,
+                            max_depth,
+                        );
 
                         licenses.extend(lookup_python_licenses(
                             all_deps,
@@ -255,73 +256,14 @@ pub fn analyze_python_licenses(package_file_path: &str, config: &FeludaConfig) -
     } else {
         log(LogLevel::Info, "Processing requirements.txt format");
 
-        let path = Path::new(package_file_path);
-        match File::open(path) {
-            Ok(file) => {
-                let reader = BufReader::new(file);
-                let mut direct_deps = Vec::new();
-
-                // Direct dependencies
-                for line_result in reader.lines() {
-                    match line_result {
-                        Ok(line) => {
-                            let line = line.trim();
-                            if line.is_empty() || line.starts_with('#') {
-                                continue;
-                            }
-
-                            // Parse requirement line (supporting various formats)
-                            if let Some((name, version)) = parse_requirement_line(line) {
-                                direct_deps.push((name, version));
-                            } else {
-                                log(LogLevel::Warn, &format!("Invalid requirement line: {line}"));
-                            }
-                        }
-                        Err(err) => {
-                            log_error("Failed to read line from requirements.txt", &err);
-                        }
-                    }
-                }
-
-                log(
-                    LogLevel::Info,
-                    &format!(
-                        "Found {} direct requirements in requirements.txt",
-                        direct_deps.len()
-                    ),
-                );
-
-                // Try to resolve all dependencies (direct + transitive)
-                let max_depth = config.dependencies.max_depth;
-                log(
-                    LogLevel::Info,
-                    &format!("Using max dependency depth: {max_depth}"),
-                );
-                let all_deps =
-                    resolve_python_dependencies(&direct_deps, package_file_path, max_depth);
-
-                licenses.extend(lookup_python_licenses(
-                    all_deps,
-                    &HashMap::new(),
-                    &known_licenses,
-                    config,
-                ));
-
-                log(
-                    LogLevel::Info,
-                    &format!(
-                        "Processed {} total dependencies (including transitive)",
-                        licenses.len()
-                    ),
-                );
-            }
-            Err(err) => {
-                if path.ends_with("requirements.txt") {
-                    crate::unreadable::check(path);
-                }
-                log_error("Failed to open requirements.txt file", &err);
-            }
-        }
+        let all_deps =
+            resolve_python_dependencies(None, package_file_path, config.dependencies.max_depth);
+        licenses.extend(lookup_python_licenses(
+            all_deps,
+            &HashMap::new(),
+            &known_licenses,
+            config,
+        ));
     }
 
     log(
@@ -614,6 +556,55 @@ fn license_from_pypi_info(info: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
+/// Traverse local pip includes even when uv resolved the dependencies. A lockfile
+/// can still resolve after an included file has been damaged.
+fn read_requirements(root: &Path, compiled: bool) -> Vec<(String, String)> {
+    let mut deps = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    let mut seen = HashSet::new();
+    while let Some(path) = pending.pop() {
+        // Resolve aliases for cycle detection only. Includes are relative to the
+        // path used to open this file, which may itself be a symlink.
+        if !seen.insert(path.canonicalize().unwrap_or_else(|_| path.clone())) {
+            continue;
+        }
+
+        let text = match crate::unreadable::read_checked(&path) {
+            Ok(text) => text,
+            // uv pip compile also handles non-UTF-8 input, including UTF-16.
+            Err(err) if compiled && err.kind() == std::io::ErrorKind::InvalidData => continue,
+            Err(err) => {
+                crate::unreadable::record(&path, err);
+                continue;
+            }
+        };
+
+        for line in text.trim_start_matches('\u{feff}').lines() {
+            let line = line.trim();
+            if let Some(include) = requirement_include(line) {
+                pending.push(path.with_file_name(include));
+            } else if let Some(dep) = parse_requirement_line(line) {
+                deps.push(dep);
+            }
+        }
+    }
+    deps
+}
+
+fn requirement_include(line: &str) -> Option<&str> {
+    let value = line.strip_prefix("-r").or_else(|| {
+        let rest = line.strip_prefix("--requirement")?;
+        rest.strip_prefix('=')
+            .or_else(|| rest.strip_prefix(char::is_whitespace))
+    })?;
+    let value = match value.find('#') {
+        Some(i) if value[..i].ends_with(char::is_whitespace) => value[..i].trim_end(),
+        _ => value,
+    };
+    let path = value.trim().trim_matches(['\'', '"']);
+    (!path.is_empty() && !path.contains("://")).then_some(path)
+}
+
 /// Parse a requirement line from requirements.txt supporting various formats
 /// Handles requirements.txt format with optional environment markers
 /// Examples:
@@ -623,6 +614,10 @@ fn license_from_pypi_info(info: &Value) -> Option<String> {
 /// - "numpy>=1.20.0; sys_platform == 'linux'"
 fn parse_requirement_line(line: &str) -> Option<(String, String)> {
     let line = line.trim();
+
+    if line.is_empty() || line.starts_with(['#', '-']) {
+        return None;
+    }
 
     // Extract marker if present
     let (base_req, marker) = if let Some((base, marker_str)) = line.split_once(';') {
@@ -664,7 +659,7 @@ fn parse_requirement_line(line: &str) -> Option<(String, String)> {
 
 /// Resolve all Python dependencies (direct + transitive) with configurable depth
 fn resolve_python_dependencies(
-    direct_deps: &[(String, String)],
+    project_deps: Option<Vec<(String, String)>>,
     package_file_path: &str,
     max_depth: u32,
 ) -> Vec<(String, String)> {
@@ -675,9 +670,8 @@ fn resolve_python_dependencies(
 
     let (uv_deps, compiled) = resolve_with_uv(package_file_path, max_depth).unwrap_or_default();
     let path = Path::new(package_file_path);
-    let needed_uv_to_decode = path.ends_with("requirements.txt")
-        && crate::unreadable::check_with_utf8_fallback(path, compiled);
-    if !uv_deps.is_empty() || needed_uv_to_decode {
+    let direct_deps = project_deps.unwrap_or_else(|| read_requirements(path, compiled));
+    if !uv_deps.is_empty() || (compiled && path.ends_with("requirements.txt")) {
         log(
             LogLevel::Info,
             &format!(
@@ -694,7 +688,7 @@ fn resolve_python_dependencies(
         LogLevel::Info,
         "Falling back to PyPI-based transitive dependency resolution",
     );
-    resolve_with_pypi(direct_deps, max_depth)
+    resolve_with_pypi(&direct_deps, max_depth)
 }
 
 /// Resolve with uv, indicating whether it compiled the input file or used `uv.lock`.
@@ -812,11 +806,6 @@ fn parse_pip_compile_output(output: &str) -> Vec<(String, String)> {
     let mut deps = Vec::new();
 
     for line in output.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-
         if let Some((name, version)) = parse_requirement_line(line) {
             deps.push((name, version));
         }
