@@ -337,6 +337,41 @@ fn a_broken_julia_file_is_reported_and_prevents_sbom() {
 }
 
 #[test]
+fn a_broken_julia_workspace_root_is_reported_for_a_member_without_a_manifest() {
+    let manifest = "julia_version = \"1.12.0\"\nmanifest_format = \"2.0\"\n\n[deps]\n";
+    let healthy = "[deps]\n[workspace]\nprojects = [\"docs\"]\n";
+    let temp = project(&[
+        ("Project.toml", healthy),
+        ("Manifest.toml", manifest),
+        ("docs/Project.toml", "[deps]\n"),
+    ]);
+    let member = temp.path().join("docs");
+    assert_clean(&member, "Project.toml");
+
+    let broken = healthy.replacen("[deps]", "[deps", 1);
+    write(temp.path(), &[("Project.toml", &broken)]);
+    assert_fails_on(&member, "Project.toml");
+    let root = fs::canonicalize(temp.path()).unwrap().join("Project.toml");
+    let lines = unread(&feluda(&member, &["--json"]));
+    assert!(
+        lines[0].starts_with(&format!("{}: ", root.display())),
+        "{lines:?}"
+    );
+}
+
+#[test]
+fn a_broken_parent_julia_project_is_ignored_when_the_project_has_a_manifest() {
+    let manifest = "julia_version = \"1.12.0\"\nmanifest_format = \"2.0\"\n\n[deps]\n";
+    let temp = project(&[
+        ("Project.toml", "[deps\n"),
+        ("Manifest.toml", manifest),
+        ("docs/Project.toml", "[deps]\n"),
+        ("docs/Manifest.toml", manifest),
+    ]);
+    assert_clean(&temp.path().join("docs"), "Project.toml");
+}
+
+#[test]
 fn nested_requirements_are_relative_to_the_including_file_without_uv() {
     let temp = project(&[
         (
