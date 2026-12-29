@@ -401,3 +401,60 @@ fn a_broken_lockfile_is_reported() {
         assert_fails_on(temp.path(), lockfile);
     }
 }
+
+#[test]
+fn a_broken_central_packages_props_is_reported() {
+    let csproj = "<Project Sdk=\"Microsoft.NET.Sdk\">\n  <PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup>\n  <ItemGroup><PackageReference Include=\"Newtonsoft.Json\" /></ItemGroup>\n</Project>\n";
+    let props = "<Project>\n  <PropertyGroup><ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally></PropertyGroup>\n  <ItemGroup><PackageVersion Include=\"Newtonsoft.Json\" Version=\"13.0.1\" /></ItemGroup>\n</Project>\n";
+    let props_cut = &props[..props.find("<PackageVersion").unwrap() + 10];
+
+    // No Directory.Packages.props: works as before.
+    let none = project(&[("app.csproj", csproj)]);
+    assert_clean(none.path(), "app.csproj");
+
+    // Same directory: healthy is clean, conflict markers and truncated XML fail.
+    let same = project(&[("app.csproj", csproj), ("Directory.Packages.props", props)]);
+    assert_clean(same.path(), "Directory.Packages.props");
+
+    write(
+        same.path(),
+        &[(
+            "Directory.Packages.props",
+            &with_conflict(props, "  <ItemGroup>"),
+        )],
+    );
+    assert_fails_on(same.path(), "Directory.Packages.props");
+
+    write(same.path(), &[("Directory.Packages.props", props_cut)]);
+    assert_fails_on(same.path(), "Directory.Packages.props");
+
+    // Parent directory: nearest broken file is reported.
+    let parent = project(&[
+        ("src/app.csproj", csproj),
+        ("Directory.Packages.props", props),
+    ]);
+    assert_clean(&parent.path().join("src"), "Directory.Packages.props");
+
+    write(
+        parent.path(),
+        &[(
+            "Directory.Packages.props",
+            &with_conflict(props, "  <ItemGroup>"),
+        )],
+    );
+    assert_fails_on(&parent.path().join("src"), "Directory.Packages.props");
+
+    // Nearest Directory.Packages.props shadows a broken one further up.
+    let shadowed = project(&[
+        ("outer/inner/app.csproj", csproj),
+        ("outer/inner/Directory.Packages.props", props),
+        (
+            "outer/Directory.Packages.props",
+            &with_conflict(props, "  <ItemGroup>"),
+        ),
+    ]);
+    assert_clean(
+        &shadowed.path().join("outer/inner"),
+        "Directory.Packages.props",
+    );
+}
