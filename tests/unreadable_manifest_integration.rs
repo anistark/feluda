@@ -6,6 +6,7 @@
 //! needs the network.
 
 use std::fs;
+use std::io::{Seek, Write};
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -276,6 +277,35 @@ fn no_sbom_is_written_without_a_project_it_could_not_read() {
     assert!(output.status.success(), "{output:?}");
     assert!(temp.path().join("sbom.spdx.json").exists());
     assert!(temp.path().join("sbom.cyclonedx.json").exists());
+}
+
+#[test]
+fn no_notice_is_written_without_a_project_it_could_not_read() {
+    let temp = node_next_to_broken_r();
+    let files = || fs::read_dir(temp.path()).unwrap().count();
+    let before = files();
+    // The menu reads its answer from stdin: 1 is NOTICE.
+    let generate = || {
+        let mut answer = tempfile::tempfile().unwrap();
+        answer.write_all(b"1\n").unwrap();
+        answer.rewind().unwrap();
+        command(temp.path(), &["generate"])
+            .stdin(answer)
+            .output()
+            .expect("failed to run feluda")
+    };
+
+    let output = generate();
+    assert_eq!(unread(&output).len(), 1, "{output:?}");
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert_eq!(files(), before, "generate wrote a file");
+
+    fs::remove_file(temp.path().join("renv.lock")).unwrap();
+    let output = generate();
+    assert!(output.status.success(), "{output:?}");
+    let notice = fs::read_to_string(temp.path().join("NOTICE")).unwrap();
+    assert!(notice.contains("left-pad"), "{notice}");
 }
 
 #[test]

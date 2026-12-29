@@ -192,10 +192,7 @@ fn run() -> FeludaResult<()> {
                 path,
                 language,
                 project_license,
-            } => {
-                handle_generate_command(path, language, project_license);
-                Ok(())
-            }
+            } => handle_generate_command(path, language, project_license),
             Commands::Sbom {
                 path,
                 filesystem,
