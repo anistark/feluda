@@ -93,7 +93,7 @@ pub fn validate(path: &Path, content: &str) -> Result<(), String> {
         ("uv.lock", _) | (_, "toml") => toml::from_str::<toml::Value>(content)
             .map(drop)
             .map_err(|e| e.to_string()),
-        (_, "xml" | "csproj" | "fsproj" | "vbproj" | "slnx") => validate_xml(content),
+        (_, "xml" | "csproj" | "fsproj" | "vbproj" | "slnx" | "props") => validate_xml(content),
         _ => Ok(()),
     }
 }

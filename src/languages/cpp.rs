@@ -36,7 +36,11 @@ impl CppPackageManager {
     }
 }
 
-pub fn analyze_cpp_licenses(project_path: &str, config: &FeludaConfig) -> Vec<LicenseInfo> {
+pub fn analyze_cpp_licenses(
+    project_path: &str,
+    config: &FeludaConfig,
+    no_local: bool,
+) -> Vec<LicenseInfo> {
     log(
         LogLevel::Info,
         &format!("Analyzing C++ dependencies from: {project_path}"),
@@ -98,7 +102,7 @@ pub fn analyze_cpp_licenses(project_path: &str, config: &FeludaConfig) -> Vec<Li
                     &format!("Processing dependency: {name} ({version})"),
                 );
 
-                let license_result = fetch_license_for_cpp_dependency(&name, &version);
+                let license_result = fetch_license_for_cpp_dependency(&name, &version, no_local);
                 let license = Some(license_result);
                 let is_restrictive =
                     is_license_restrictive(&license, &known_licenses, config.strict);
@@ -662,18 +666,24 @@ fn parse_workspace_bazel(workspace_path: &Path) -> Result<Vec<(String, String)>,
     Ok(dependencies)
 }
 
-fn fetch_license_for_cpp_dependency(name: &str, version: &str) -> String {
+fn fetch_license_for_cpp_dependency(name: &str, version: &str, no_local: bool) -> String {
     match version {
-        "latest" | "git" => fetch_license_from_vcpkg_registry(name),
+        "latest" | "git" => fetch_license_from_vcpkg_registry(name, no_local),
         v if v.chars().next().unwrap_or('0').is_ascii_digit() => {
             fetch_license_from_conan_center(name, version)
         }
-        "system" => fetch_license_from_system_package(name),
+        "system" => {
+            if no_local {
+                format!("Unknown license (system: {name})")
+            } else {
+                fetch_license_from_system_package(name)
+            }
+        }
         _ => format!("Unknown license for {name}: {version}"),
     }
 }
 
-fn fetch_license_from_vcpkg_registry(package_name: &str) -> String {
+fn fetch_license_from_vcpkg_registry(package_name: &str, no_local: bool) -> String {
     let url = format!(
         "https://raw.githubusercontent.com/microsoft/vcpkg/master/ports/{package_name}/vcpkg.json"
     );
@@ -688,11 +698,13 @@ fn fetch_license_from_vcpkg_registry(package_name: &str) -> String {
         }
     }
 
-    // Local fallback: vcpkg installs a copyright file at
-    // <VCPKG_ROOT>/installed/<triplet>/share/<port>/copyright.
-    if let Some(root) = vcpkg_root() {
-        if let Some(license) = detect_license_in_vcpkg_install(&root, package_name) {
-            return license;
+    if !no_local {
+        // Local fallback: vcpkg installs a copyright file at
+        // <VCPKG_ROOT>/installed/<triplet>/share/<port>/copyright.
+        if let Some(root) = vcpkg_root() {
+            if let Some(license) = detect_license_in_vcpkg_install(&root, package_name) {
+                return license;
+            }
         }
     }
 
@@ -966,7 +978,7 @@ find_package(OpenSSL REQUIRED)
         fs::write(&dummy_file, "").unwrap();
 
         let config = FeludaConfig::default();
-        let result = analyze_cpp_licenses(dummy_file.to_str().unwrap(), &config);
+        let result = analyze_cpp_licenses(dummy_file.to_str().unwrap(), &config, false);
 
         // Should be empty since no build files exist
         assert!(result.is_empty());

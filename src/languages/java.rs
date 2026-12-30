@@ -481,8 +481,10 @@ fn parse_gradle_dependencies(content: &str) -> Vec<JavaDependency> {
     .unwrap();
 
     // Match: implementation(group: 'com.example', name: 'lib', version: '1.0')
+    // Also without the parentheses (Groovy), with `group = "..."` (Kotlin),
+    // with an unquoted version variable, or without a version (`RELEASE`).
     let named_re = Regex::new(
-        r#"(?s)(?:implementation|api|compileOnly|runtimeOnly|annotationProcessor|compile)\s*\(\s*group\s*:\s*['"]([^'"]+)['"]\s*,\s*name\s*:\s*['"]([^'"]+)['"]\s*,\s*version\s*:\s*['"]([^'"]+)['"]\s*\)"#,
+        r#"(?m)(?:^|[{;])\s*(?:implementation|api|compileOnly|runtimeOnly|annotationProcessor|compile)(?:\s*\(|\s)\s*group\s*[:=]\s*['"]([^'"]+)['"]\s*,\s*name\s*[:=]\s*['"]([^'"]+)['"](?:\s*,\s*version\s*[:=]\s*(?:['"]([^'"]+)['"]|([A-Za-z_][A-Za-z0-9_.]*)))?"#,
     )
     .unwrap();
 
@@ -494,10 +496,15 @@ fn parse_gradle_dependencies(content: &str) -> Vec<JavaDependency> {
     }
 
     for cap in named_re.captures_iter(content) {
+        let version = match (cap.get(3), cap.get(4)) {
+            (Some(quoted), _) => quoted.as_str().to_string(),
+            (None, Some(var)) => format!("${}", var.as_str()),
+            (None, None) => "RELEASE".to_string(),
+        };
         deps.push(JavaDependency {
             group_id: cap[1].to_string(),
             artifact_id: cap[2].to_string(),
-            version: cap[3].to_string(),
+            version,
         });
     }
 
@@ -1411,6 +1418,148 @@ dependencies {
 "#;
         let deps = parse_gradle_dependencies(content);
         assert!(deps.iter().any(|d| d.artifact_id == "kafka-clients"));
+    }
+
+    #[test]
+    fn test_parse_gradle_dependencies_named_without_parentheses() {
+        let content = r#"
+dependencies {
+    implementation group: 'org.apache.kafka', name: 'kafka-clients', version: '3.4.0'
+    api group: "com.itextpdf", name: "itextpdf", version: "5.5.13.3"
+    compileOnly group: 'org.projectlombok',
+        name: 'lombok',
+        version: '1.18.24'
+    runtimeOnly (group: 'com.h2database', name: 'h2', version: '2.2.224')
+    // implementation group: 'commented', name: 'out', version: '1.0'
+    testImplementation group: 'junit', name: 'junit', version: '4.13.2'
+}
+"#;
+        let found: Vec<String> = parse_gradle_dependencies(content)
+            .iter()
+            .map(|d| format!("{}:{}:{}", d.group_id, d.artifact_id, d.version))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                "org.apache.kafka:kafka-clients:3.4.0",
+                "com.itextpdf:itextpdf:5.5.13.3",
+                "org.projectlombok:lombok:1.18.24",
+                "com.h2database:h2:2.2.224",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_parse_gradle_dependencies_named_kotlin() {
+        let content = r#"
+dependencies {
+    implementation(group = "com.itextpdf", name = "itextpdf", version = "5.5.13.3")
+}
+"#;
+        let deps = parse_gradle_dependencies(content);
+        assert_eq!(deps.len(), 1);
+        assert_eq!(deps[0].artifact_id, "itextpdf");
+        assert_eq!(deps[0].version, "5.5.13.3");
+    }
+
+    #[test]
+    fn test_parse_gradle_dependencies_named_on_one_line() {
+        let content = "dependencies { implementation(group: 'a', name: 'b', version: '1'); api group: 'c', name: 'd', version: '2' }";
+        let deps = parse_gradle_dependencies(content);
+        assert_eq!(deps.len(), 2);
+    }
+
+    #[test]
+    fn test_parse_gradle_dependencies_named_without_version() {
+        let content = r#"
+dependencies {
+    implementation group: 'org.mariadb.jdbc', name: 'mariadb-java-client'
+    api(group: 'com.example', name: 'with-parens')
+    runtimeOnly(group = "com.example", name = "kotlin-no-ver")
+    compileOnly group: 'com.example', name: 'with-ext', ext: 'jar'
+    // implementation group: 'commented', name: 'out'
+}
+"#;
+        let found: Vec<String> = parse_gradle_dependencies(content)
+            .iter()
+            .map(|d| format!("{}:{}:{}", d.group_id, d.artifact_id, d.version))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                "org.mariadb.jdbc:mariadb-java-client:RELEASE",
+                "com.example:with-parens:RELEASE",
+                "com.example:kotlin-no-ver:RELEASE",
+                "com.example:with-ext:RELEASE",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_parse_gradle_dependencies_named_unquoted_version() {
+        let content = r#"
+dependencies {
+    implementation group: 'org.mariadb.jdbc', name: 'mariadb-java-client', version: mariaVersion
+    api(group: 'com.example', name: 'with-parens', version: apiVersion)
+    runtimeOnly(group = "com.example", name = "kotlin-var", version = kotlinVersion)
+    compileOnly group: 'com.example',
+        name: 'dotted-var',
+        version: project.sharedVersion
+    implementation group: 'com.example', name: 'quoted-stays-literal', version: 'mariaVersion'
+    // implementation group: 'commented', name: 'out', version: mariaVersion
+}
+"#;
+        let found: Vec<String> = parse_gradle_dependencies(content)
+            .iter()
+            .map(|d| format!("{}:{}:{}", d.group_id, d.artifact_id, d.version))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                "org.mariadb.jdbc:mariadb-java-client:$mariaVersion",
+                "com.example:with-parens:$apiVersion",
+                "com.example:kotlin-var:$kotlinVersion",
+                "com.example:dotted-var:$project.sharedVersion",
+                "com.example:quoted-stays-literal:mariaVersion",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_parse_gradle_build_resolves_unquoted_named_version() {
+        let temp_dir = TempDir::new().unwrap();
+        let build_path = temp_dir.path().join("build.gradle");
+        fs::write(
+            &build_path,
+            r#"
+dependencies {
+    implementation group: 'org.mariadb.jdbc', name: 'mariadb-java-client', version: mariaVersion
+    api group: 'com.example', name: 'unresolved', version: unknownVersion
+    runtimeOnly group: 'com.example', name: 'no-version'
+    compileOnly group: 'com.example', name: 'quoted', version: 'mariaVersion'
+}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            temp_dir.path().join("gradle.properties"),
+            "mariaVersion=3.3.2\n",
+        )
+        .unwrap();
+
+        let found: Vec<String> = parse_gradle_build(build_path.to_str().unwrap(), temp_dir.path())
+            .iter()
+            .map(|d| format!("{}:{}:{}", d.group_id, d.artifact_id, d.version))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                "com.example:no-version:RELEASE",
+                "com.example:quoted:mariaVersion",
+                "com.example:unresolved:$unknownVersion",
+                "org.mariadb.jdbc:mariadb-java-client:3.3.2",
+            ]
+        );
     }
 
     #[test]

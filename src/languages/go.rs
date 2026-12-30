@@ -29,7 +29,11 @@ pub struct GoPackages {
 }
 
 /// Analyze the licenses of Go dependencies
-pub fn analyze_go_licenses(go_mod_path: &str, config: &FeludaConfig) -> Vec<LicenseInfo> {
+pub fn analyze_go_licenses(
+    go_mod_path: &str,
+    config: &FeludaConfig,
+    no_local: bool,
+) -> Vec<LicenseInfo> {
     log(
         LogLevel::Info,
         &format!("Analyzing Go dependencies from: {go_mod_path}"),
@@ -50,7 +54,7 @@ pub fn analyze_go_licenses(go_mod_path: &str, config: &FeludaConfig) -> Vec<Lice
     };
 
     let all_deps = resolve_go_mod_dependencies(go_mod_path, config);
-    let licenses = lookup_go_licenses(all_deps, &known_licenses, config);
+    let licenses = lookup_go_licenses(all_deps, &known_licenses, config, no_local);
 
     log(
         LogLevel::Info,
@@ -90,9 +94,14 @@ fn lookup_go_licenses(
     deps: Vec<(String, String)>,
     known_licenses: &HashMap<String, License>,
     config: &FeludaConfig,
+    no_local: bool,
 ) -> Vec<LicenseInfo> {
     // Asked once for the whole list: `go env` is a process spawn per call.
-    let module_cache = get_gomodcache_path();
+    let module_cache = if no_local {
+        None
+    } else {
+        get_gomodcache_path()
+    };
 
     crate::languages::with_lookup_pool(config, || {
         deps.into_par_iter()
@@ -143,6 +152,7 @@ fn lookup_go_licenses(
 pub fn analyze_go_workspace_licenses(
     workspace_root: &std::path::Path,
     config: &FeludaConfig,
+    no_local: bool,
 ) -> Vec<LicenseInfo> {
     let go_work_path = workspace_root.join("go.work");
     log(
@@ -239,7 +249,7 @@ pub fn analyze_go_workspace_licenses(
     };
 
     let (deps, members): (Vec<_>, Vec<_>) = members_of.into_iter().unzip();
-    let mut result = lookup_go_licenses(deps, &known_licenses, config);
+    let mut result = lookup_go_licenses(deps, &known_licenses, config, no_local);
     for (info, members) in result.iter_mut().zip(members) {
         info.sub_project = Some(members.into_iter().collect::<Vec<_>>().join(", "));
     }
@@ -498,11 +508,11 @@ fn parse_go_mod_graph_output(output: &str, max_depth: u32) -> Vec<(String, Strin
 
             // Parse module name and version
             if let Some((from_name, from_version)) = parse_go_module_version(from) {
-                all_deps.insert(from_name.clone(), from_version);
+                keep_newest_version(&mut all_deps, from_name, from_version);
             }
 
             if let Some((to_name, to_version)) = parse_go_module_version(to) {
-                all_deps.insert(to_name.clone(), to_version);
+                keep_newest_version(&mut all_deps, to_name, to_version);
 
                 // Track edges for depth calculation
                 edges
@@ -611,6 +621,20 @@ fn parse_go_mod_graph_output(output: &str, max_depth: u32) -> Vec<(String, Strin
     filtered_deps
 }
 
+/// Record a module version from the graph unless a newer one is already known.
+///
+/// The graph names every version some module asks for. Go builds with the highest of them
+/// (minimal version selection), so that is the one whose license counts.
+fn keep_newest_version(deps: &mut HashMap<String, String>, name: String, version: String) {
+    let parse = |v: &str| semver::Version::parse(v.strip_prefix('v').unwrap_or(v)).ok();
+    match deps.get(&name) {
+        Some(known) if parse(known) >= parse(&version) => {}
+        _ => {
+            deps.insert(name, version);
+        }
+    }
+}
+
 /// Check if a module name should be excluded from dependency analysis
 fn is_excluded_go_module(module_name: &str) -> bool {
     EXCLUDED_GO_MODULES.contains(&module_name)
@@ -646,12 +670,14 @@ fn parse_go_module_version(module_str: &str) -> Option<(String, String)> {
 pub fn fetch_license_for_go_dependency(
     name: impl Into<String>,
     version: impl Into<String>,
+    no_local: bool,
 ) -> String {
-    fetch_license_for_go_module(
-        get_gomodcache_path().as_deref(),
-        &name.into(),
-        &version.into(),
-    )
+    let module_cache = if no_local {
+        None
+    } else {
+        get_gomodcache_path()
+    };
+    fetch_license_for_go_module(module_cache.as_deref(), &name.into(), &version.into())
 }
 
 /// [`fetch_license_for_go_dependency`] against a module cache the caller already located, so a
@@ -1057,7 +1083,7 @@ mod tests {
     #[test]
     fn test_fetch_license_for_go_dependency_error_handling() {
         // Test with invalid package name
-        let result = fetch_license_for_go_dependency("invalid/package/name", "v1.0.0");
+        let result = fetch_license_for_go_dependency("invalid/package/name", "v1.0.0", false);
         assert_eq!(result, "Unknown");
     }
 
@@ -1116,6 +1142,35 @@ github.com/bytedance/sonic@v1.9.1 github.com/klauspost/cpuid/v2@v2.0.9
         let dep_names: Vec<String> = deps.iter().map(|(name, _)| name.clone()).collect();
         assert!(dep_names.contains(&"github.com/gin-gonic/gin".to_string()));
         assert!(dep_names.contains(&"github.com/golang/protobuf".to_string()));
+    }
+
+    #[test]
+    fn test_parse_go_mod_graph_output_reports_the_version_go_selects() {
+        // The older versions come last, and v0.9.0 sorts after v0.21.0 as text.
+        let graph_output = "\
+example.org/app golang.org/x/text@v0.21.0
+example.org/app github.com/spf13/viper@v1.18.2
+example.org/app example.org/pseudo@v0.0.0-20240102000000-aaaaaaaaaaaa
+example.org/app example.org/old@v2.0.0+incompatible
+github.com/spf13/viper@v1.18.2 golang.org/x/text@v0.14.0
+github.com/spf13/viper@v1.18.2 golang.org/x/text@v0.9.0
+github.com/spf13/viper@v1.18.2 example.org/pseudo@v0.0.0-20230102000000-ffffffffffff
+github.com/spf13/viper@v1.18.2 example.org/old@v1.9.0
+";
+
+        let deps = parse_go_mod_graph_output(graph_output, 5);
+        let version = |name: &str| {
+            deps.iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, version)| version.as_str())
+        };
+
+        assert_eq!(version("golang.org/x/text"), Some("v0.21.0"));
+        assert_eq!(
+            version("example.org/pseudo"),
+            Some("v0.0.0-20240102000000-aaaaaaaaaaaa")
+        );
+        assert_eq!(version("example.org/old"), Some("v2.0.0+incompatible"));
     }
 
     #[test]
@@ -1260,7 +1315,7 @@ use (
         let temp = tempfile::TempDir::new().unwrap();
         std::fs::write(temp.path().join("go.work"), "go 1.22\n").unwrap();
         let cfg = crate::config::FeludaConfig::default();
-        let result = analyze_go_workspace_licenses(temp.path(), &cfg);
+        let result = analyze_go_workspace_licenses(temp.path(), &cfg, false);
         assert!(result.is_empty());
     }
 }

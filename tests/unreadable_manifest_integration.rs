@@ -360,6 +360,44 @@ fn a_broken_julia_workspace_root_is_reported_for_a_member_without_a_manifest() {
 }
 
 #[test]
+fn a_broken_nested_julia_workspace_is_reported_when_only_the_root_has_a_manifest() {
+    let manifest = "julia_version = \"1.12.0\"\nmanifest_format = \"2.0\"\n\n[deps]\n";
+    let healthy = "[deps]\n[workspace]\nprojects = [\"sub\"]\n";
+    let temp = project(&[
+        (
+            "Project.toml",
+            "[deps]\n[workspace]\nprojects = [\"mid\"]\n",
+        ),
+        ("Manifest.toml", manifest),
+        ("mid/Project.toml", healthy),
+        ("mid/sub/Project.toml", "[deps]\n"),
+    ]);
+    let member = temp.path().join("mid/sub");
+    assert_clean(&member, "Project.toml");
+
+    let broken = healthy.replacen("[deps]", "[deps", 1);
+    write(temp.path(), &[("mid/Project.toml", &broken)]);
+    assert_fails_on(&member, "Project.toml");
+    let mid = fs::canonicalize(temp.path().join("mid")).unwrap();
+    let lines = unread(&feluda(&member, &["--json"]));
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(
+        lines[0].starts_with(&format!("{}: ", mid.join("Project.toml").display())),
+        "{lines:?}"
+    );
+}
+
+#[test]
+fn a_broken_parent_julia_project_is_ignored_without_a_manifest_there_or_above() {
+    let temp = project(&[
+        ("Project.toml", "[deps]\n"),
+        ("mid/Project.toml", "[deps\n"),
+        ("mid/sub/Project.toml", "[deps]\n"),
+    ]);
+    assert_clean(&temp.path().join("mid/sub"), "Project.toml");
+}
+
+#[test]
 fn a_broken_parent_julia_project_is_ignored_when_the_project_has_a_manifest() {
     let manifest = "julia_version = \"1.12.0\"\nmanifest_format = \"2.0\"\n\n[deps]\n";
     let temp = project(&[
@@ -636,4 +674,74 @@ fn a_broken_lockfile_is_reported() {
         );
         assert_fails_on(temp.path(), lockfile);
     }
+}
+
+#[test]
+fn a_broken_central_packages_props_is_reported() {
+    let csproj = "<Project Sdk=\"Microsoft.NET.Sdk\">\n  <PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup>\n  <ItemGroup><PackageReference Include=\"Newtonsoft.Json\" /></ItemGroup>\n</Project>\n";
+    let props = "<Project>\n  <PropertyGroup><ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally></PropertyGroup>\n  <ItemGroup><PackageVersion Include=\"Newtonsoft.Json\" Version=\"13.0.1\" /></ItemGroup>\n</Project>\n";
+    let props_cut = &props[..props.find("<PackageVersion").unwrap() + 10];
+
+    // No Directory.Packages.props: works as before.
+    let none = project(&[("app.csproj", csproj)]);
+    assert_clean(none.path(), "app.csproj");
+
+    // Same directory: healthy is clean, conflict markers and truncated XML fail.
+    let same = project(&[("app.csproj", csproj), ("Directory.Packages.props", props)]);
+    assert_clean(same.path(), "Directory.Packages.props");
+
+    write(
+        same.path(),
+        &[(
+            "Directory.Packages.props",
+            &with_conflict(props, "  <ItemGroup>"),
+        )],
+    );
+    assert_fails_on(same.path(), "Directory.Packages.props");
+
+    write(same.path(), &[("Directory.Packages.props", props_cut)]);
+    assert_fails_on(same.path(), "Directory.Packages.props");
+
+    // Parent directory: nearest broken file is reported.
+    let parent = project(&[
+        ("src/app.csproj", csproj),
+        ("Directory.Packages.props", props),
+    ]);
+    assert_clean(&parent.path().join("src"), "Directory.Packages.props");
+
+    write(
+        parent.path(),
+        &[(
+            "Directory.Packages.props",
+            &with_conflict(props, "  <ItemGroup>"),
+        )],
+    );
+    assert_fails_on(&parent.path().join("src"), "Directory.Packages.props");
+
+    // Nearest Directory.Packages.props shadows a broken one further up.
+    let shadowed = project(&[
+        ("outer/inner/app.csproj", csproj),
+        ("outer/inner/Directory.Packages.props", props),
+        (
+            "outer/Directory.Packages.props",
+            &with_conflict(props, "  <ItemGroup>"),
+        ),
+    ]);
+    assert_clean(
+        &shadowed.path().join("outer/inner"),
+        "Directory.Packages.props",
+    );
+
+    // Project references using `..` resolve to the same broken parent file and report it once.
+    let app_with_refs = "<Project Sdk=\"Microsoft.NET.Sdk\">\n  <PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup>\n  <ItemGroup>\n    <ProjectReference Include=\"..\\Lib\\Lib.csproj\" />\n    <ProjectReference Include=\"..\\Core\\Core.csproj\" />\n  </ItemGroup>\n</Project>\n";
+    let refs = project(&[
+        ("src/App/App.csproj", app_with_refs),
+        ("src/Lib/Lib.csproj", csproj),
+        ("src/Core/Core.csproj", csproj),
+        (
+            "src/Directory.Packages.props",
+            &with_conflict(props, "  <ItemGroup>"),
+        ),
+    ]);
+    assert_fails_on(&refs.path().join("src/App"), "Directory.Packages.props");
 }

@@ -770,6 +770,33 @@ pub fn unversioned_gnu_license(stated: &str) -> Option<&'static str> {
     }
 }
 
+/// The licenses a CRAN entry names beside `file LICENSE`: `GPL-3 + file LICENSE` and
+/// `GPL-3 | file LICENSE` both give `GPL-3.0`.
+///
+/// For classification only. The file can add terms or be a license of its own, which is why the
+/// entry has no id, but a named license is enough to say a dependency is restrictive. `None` when
+/// the entry has no `file LICENSE`, names nothing else or has a part this module can't name.
+pub fn named_beside_license_file(stated: &str) -> Option<String> {
+    static FILE_PART: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+
+    let file_part = compiled(&FILE_PART, r"(?i)(^|\+)\s*file\s+licen[cs]e$");
+    if stated.len() > LONGEST_TITLE || !stated.split('|').any(|p| file_part.is_match(p.trim())) {
+        return None;
+    }
+    let named: Option<Vec<String>> = stated
+        .split('|')
+        .map(|part| file_part.replace(part.trim(), "").trim().to_string())
+        .filter(|license| !license.is_empty())
+        .map(|license| {
+            stated_to_expression(&license)
+                .or_else(|| unversioned_gnu_license(&license).map(str::to_string))
+        })
+        .collect();
+    named
+        .filter(|licenses| !licenses.is_empty())
+        .map(|licenses| licenses.join(" OR "))
+}
+
 // ── Tokeniser ────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1581,6 +1608,30 @@ mod tests {
         assert_eq!(unversioned_gnu_license("GPL or MIT"), None);
         assert_eq!(unversioned_gnu_license("Apache Software License"), None);
         assert_eq!(unversioned_gnu_license("MIT"), None);
+    }
+
+    #[test]
+    fn test_cran_entries_name_a_license_beside_the_file() {
+        for (stated, expected) in [
+            ("GPL-3 | file LICENSE", Some("GPL-3.0")),
+            ("GPL-2 | file LICENSE", Some("GPL-2.0")),
+            ("GPL-3 + file LICENSE", Some("GPL-3.0")),
+            ("GPL-3 + file LICENCE", Some("GPL-3.0")),
+            ("AGPL-3 | file LICENSE", Some("AGPL-3.0")),
+            ("LGPL (>= 2.1) + file LICENSE", Some("LGPL-2.1-or-later")),
+            ("GPL + file LICENSE", Some("GPL-3.0")),
+            ("GPL-2 | GPL-3 | file LICENSE", Some("GPL-2.0 OR GPL-3.0")),
+            ("GPL-2 | MIT + file LICENSE", Some("GPL-2.0 OR MIT")),
+            ("file LICENSE", None),
+            ("GPL-3", None),
+            ("GPL-3 | Unlimited | file LICENSE", None),
+        ] {
+            assert_eq!(
+                named_beside_license_file(stated).as_deref(),
+                expected,
+                "{stated}"
+            );
+        }
     }
 
     #[test]

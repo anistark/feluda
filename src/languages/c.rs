@@ -13,7 +13,11 @@ use crate::licenses::{
 };
 use crate::purl::Ecosystem;
 
-pub fn analyze_c_licenses(project_path: &str, config: &FeludaConfig) -> Vec<LicenseInfo> {
+pub fn analyze_c_licenses(
+    project_path: &str,
+    config: &FeludaConfig,
+    no_local: bool,
+) -> Vec<LicenseInfo> {
     log(
         LogLevel::Info,
         &format!("Analyzing C dependencies from: {project_path}"),
@@ -65,7 +69,7 @@ pub fn analyze_c_licenses(project_path: &str, config: &FeludaConfig) -> Vec<Lice
                     &format!("Processing dependency: {name} ({version})"),
                 );
 
-                let license_result = fetch_license_for_c_dependency(&name, &version);
+                let license_result = fetch_license_for_c_dependency(&name, &version, no_local);
                 let license = Some(license_result);
                 let is_restrictive =
                     is_license_restrictive(&license, &known_licenses, config.strict);
@@ -519,16 +523,18 @@ fn parse_makefile_content(content: &str) -> Result<Vec<(String, String)>, String
     Ok(dependencies)
 }
 
-fn fetch_license_for_c_dependency(name: &str, version: &str) -> String {
-    if version == "system" {
-        if let Ok(license) = get_system_package_license(name) {
+fn fetch_license_for_c_dependency(name: &str, version: &str, no_local: bool) -> String {
+    if !no_local {
+        if version == "system" {
+            if let Ok(license) = get_system_package_license(name) {
+                return license;
+            }
+        }
+
+        // Local fallback: Debian-style installs ship a license at /usr/share/doc/<pkg>/copyright.
+        if let Some(license) = detect_license_in_system_doc_dir(name) {
             return license;
         }
-    }
-
-    // Local fallback: Debian-style installs ship a license at /usr/share/doc/<pkg>/copyright.
-    if let Some(license) = detect_license_in_system_doc_dir(name) {
-        return license;
     }
 
     format!("Unknown license for {name}: {version}")

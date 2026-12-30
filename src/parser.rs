@@ -548,8 +548,11 @@ fn parse_dependencies(
                     unreadable::check(&go_work_path);
                     indicator.update_progress("analyzing go.work");
 
-                    let deps =
-                        crate::languages::go::analyze_go_workspace_licenses(project_path, config);
+                    let deps = crate::languages::go::analyze_go_workspace_licenses(
+                        project_path,
+                        config,
+                        no_local,
+                    );
                     indicator.update_progress(&format!("found {} dependencies", deps.len()));
                     deps
                 } else {
@@ -564,7 +567,7 @@ fn parse_dependencies(
 
                     match project_path.to_str() {
                         Some(path_str) => {
-                            let deps = analyze_go_licenses(path_str, config);
+                            let deps = analyze_go_licenses(path_str, config, no_local);
                             indicator
                                 .update_progress(&format!("found {} dependencies", deps.len()));
                             deps
@@ -591,7 +594,7 @@ fn parse_dependencies(
 
                     match project_path.to_str() {
                         Some(path_str) => {
-                            let deps = analyze_python_licenses(path_str, config);
+                            let deps = analyze_python_licenses(path_str, config, no_local);
                             indicator
                                 .update_progress(&format!("found {} dependencies", deps.len()));
                             deps
@@ -620,7 +623,7 @@ fn parse_dependencies(
 
                     match project_path.to_str() {
                         Some(path_str) => {
-                            let deps = analyze_c_licenses(path_str, config);
+                            let deps = analyze_c_licenses(path_str, config, no_local);
                             indicator
                                 .update_progress(&format!("found {} dependencies", deps.len()));
                             deps
@@ -649,7 +652,7 @@ fn parse_dependencies(
 
                     match project_path.to_str() {
                         Some(path_str) => {
-                            let deps = analyze_cpp_licenses(path_str, config);
+                            let deps = analyze_cpp_licenses(path_str, config, no_local);
                             indicator
                                 .update_progress(&format!("found {} dependencies", deps.len()));
                             deps
@@ -707,7 +710,7 @@ fn parse_dependencies(
 
                     match project_path.to_str() {
                         Some(path_str) => {
-                            let deps = analyze_dotnet_licenses(path_str, config);
+                            let deps = analyze_dotnet_licenses(path_str, config, no_local);
                             indicator
                                 .update_progress(&format!("found {} dependencies", deps.len()));
                             deps
@@ -736,7 +739,7 @@ fn parse_dependencies(
 
                     match project_path.to_str() {
                         Some(path_str) => {
-                            let deps = analyze_r_licenses(path_str, config);
+                            let deps = analyze_r_licenses(path_str, config, no_local);
                             indicator
                                 .update_progress(&format!("found {} dependencies", deps.len()));
                             deps
@@ -794,7 +797,7 @@ fn parse_dependencies(
 
                     match project_path.to_str() {
                         Some(path_str) => {
-                            let deps = analyze_ruby_licenses(path_str, config);
+                            let deps = analyze_ruby_licenses(path_str, config, no_local);
                             indicator
                                 .update_progress(&format!("found {} dependencies", deps.len()));
                             deps

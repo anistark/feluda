@@ -119,7 +119,11 @@ fn parse_marker_components(marker_str: &str) -> Vec<MarkerComponent> {
 }
 
 /// Analyze the licenses of Python dependencies with transitive resolution
-pub fn analyze_python_licenses(package_file_path: &str, config: &FeludaConfig) -> Vec<LicenseInfo> {
+pub fn analyze_python_licenses(
+    package_file_path: &str,
+    config: &FeludaConfig,
+    no_local: bool,
+) -> Vec<LicenseInfo> {
     let mut licenses = Vec::new();
     log(
         LogLevel::Info,
@@ -242,6 +246,7 @@ pub fn analyze_python_licenses(package_file_path: &str, config: &FeludaConfig) -
                             &attribution,
                             &known_licenses,
                             config,
+                            no_local,
                         ));
                     }
                 }
@@ -263,6 +268,7 @@ pub fn analyze_python_licenses(package_file_path: &str, config: &FeludaConfig) -
             &HashMap::new(),
             &known_licenses,
             config,
+            no_local,
         ));
     }
 
@@ -280,9 +286,14 @@ fn lookup_python_licenses(
     attribution: &HashMap<String, BTreeSet<String>>,
     known_licenses: &HashMap<String, License>,
     config: &FeludaConfig,
+    no_local: bool,
 ) -> Vec<LicenseInfo> {
     // Listed once for the whole list: each listing spawns `python3` and `python`.
-    let site_packages = get_python_site_packages_paths();
+    let site_packages = if no_local {
+        Vec::new()
+    } else {
+        get_python_site_packages_paths()
+    };
 
     crate::languages::with_lookup_pool(config, || {
         deps.into_par_iter()
@@ -332,8 +343,13 @@ fn lookup_python_licenses(
 }
 
 /// Fetch the license for a Python dependency, trying local sources first, then PyPI
-pub fn fetch_license_for_python_dependency(name: &str, version: &str) -> String {
-    fetch_license_for_python_package(&get_python_site_packages_paths(), name, version)
+pub fn fetch_license_for_python_dependency(name: &str, version: &str, no_local: bool) -> String {
+    let site_packages = if no_local {
+        Vec::new()
+    } else {
+        get_python_site_packages_paths()
+    };
+    fetch_license_for_python_package(&site_packages, name, version)
 }
 
 /// [`fetch_license_for_python_dependency`] against site-packages directories the caller already
@@ -597,7 +613,7 @@ fn read_requirements(root: &Path, compiled: bool) -> Vec<(String, String)> {
             continue;
         }
 
-        for line in text.trim_start_matches('\u{feff}').lines() {
+        for line in logical_requirement_lines(text.trim_start_matches('\u{feff}')) {
             let line = line.trim();
             if let Some(include) = requirement_include(line) {
                 if !include.contains("://") {
@@ -616,31 +632,118 @@ fn read_requirements(root: &Path, compiled: bool) -> Vec<(String, String)> {
     deps
 }
 
+/// Join backslash-continued physical lines according to pip's requirements format,
+/// without joining comment-only lines onto the next line.
+fn logical_requirement_lines(text: &str) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    let mut continuing = false;
+
+    for raw in text.lines() {
+        let raw = raw.strip_suffix('\r').unwrap_or(raw);
+        if continuing {
+            if raw.trim_start().starts_with('#') {
+                lines.push(std::mem::take(&mut current));
+                continuing = false;
+            } else if let Some(prefix) = raw.strip_suffix('\\') {
+                current.push_str(prefix);
+            } else {
+                current.push_str(raw);
+                lines.push(std::mem::take(&mut current));
+                continuing = false;
+            }
+        } else if !raw.trim_start().starts_with('#') {
+            if let Some(prefix) = raw.strip_suffix('\\') {
+                current.push_str(prefix);
+                continuing = true;
+            } else {
+                lines.push(raw.to_string());
+            }
+        } else {
+            lines.push(raw.to_string());
+        }
+    }
+
+    if continuing && !current.is_empty() {
+        lines.push(current);
+    }
+
+    lines
+}
+
+/// Strip a pip requirements comment: `#` begins a comment only at the start of a line
+/// or immediately after whitespace, keeping URL fragments like `#sha256=...`.
+fn strip_requirement_comment(line: &str) -> &str {
+    for (i, _) in line.match_indices('#') {
+        if i == 0 || line[..i].ends_with(char::is_whitespace) {
+            return line[..i].trim_end();
+        }
+    }
+    line.trim_end()
+}
+
+/// Strip per-requirement pip options (such as `--hash=...`) outside quoted marker values.
+fn strip_requirement_options(line: &str) -> &str {
+    let mut in_quote: Option<char> = None;
+    let mut prev_whitespace = false;
+    for (i, ch) in line.char_indices() {
+        match in_quote {
+            Some(q) if ch == q => in_quote = None,
+            Some(_) => {}
+            None if ch == '\'' || ch == '"' => in_quote = Some(ch),
+            None if ch == '-' && prev_whitespace => return line[..i].trim_end(),
+            None => {}
+        }
+        prev_whitespace = ch.is_whitespace();
+    }
+    line.trim_end()
+}
+
+/// Remove `[extra,...]` brackets from a requirement name while preserving any trailing URL.
+fn strip_requirement_extras(name: &str) -> String {
+    if let Some(start) = name.find('[') {
+        if let Some(rel_end) = name[start..].find(']') {
+            let before = name[..start].trim_end();
+            let after = name[start + rel_end + 1..].trim_start();
+            return if after.is_empty() {
+                before.to_string()
+            } else {
+                format!("{before} {after}")
+            };
+        }
+    }
+    name.trim().to_string()
+}
+
 fn requirement_include(line: &str) -> Option<&str> {
     let value = line.strip_prefix("-r").or_else(|| {
         let rest = line.strip_prefix("--requirement")?;
         rest.strip_prefix('=')
             .or_else(|| rest.strip_prefix(char::is_whitespace))
     })?;
-    let value = match value.find('#') {
-        Some(i) if value[..i].ends_with(char::is_whitespace) => value[..i].trim_end(),
-        _ => value,
-    };
+    let value = strip_requirement_comment(value);
     let path = value.trim().trim_matches(['\'', '"']);
     (!path.is_empty()).then_some(path)
 }
 
 /// Parse a requirement line from requirements.txt supporting various formats
-/// Handles requirements.txt format with optional environment markers
+/// Handles requirements.txt format with optional environment markers, inline comments,
+/// extras, hashes/per-requirement options, and trailing line continuations.
 /// Examples:
 /// - "requests==2.31.0"
 /// - "flask>=2.0.0"
 /// - "django; python_version >= '3.8'"
 /// - "numpy>=1.20.0; sys_platform == 'linux'"
 fn parse_requirement_line(line: &str) -> Option<(String, String)> {
-    let line = line.trim();
+    let line = strip_requirement_comment(line.trim());
+    let line = line.strip_suffix('\\').unwrap_or(line).trim();
 
-    if line.is_empty() || line.starts_with(['#', '-']) {
+    if line.is_empty() || line.starts_with('-') {
+        return None;
+    }
+
+    let line = strip_requirement_options(line);
+    if line.is_empty() {
         return None;
     }
 
@@ -668,17 +771,24 @@ fn parse_requirement_line(line: &str) -> Option<(String, String)> {
         .or_else(|| base_req.split_once("<="))
         .or_else(|| base_req.split_once("<"))
     {
-        let name = name.trim();
+        let name = strip_requirement_extras(name);
+        if name.is_empty() {
+            return None;
+        }
         let version = version
             .trim()
             .trim_matches('"')
             .trim_matches('\'')
             .replace("^", "")
             .replace("~", "");
-        Some((name.to_string(), version))
+        Some((name, version))
     } else {
         // Package name without version (with or without marker)
-        Some((base_req.to_string(), "latest".to_string()))
+        let name = strip_requirement_extras(base_req);
+        if name.is_empty() {
+            return None;
+        }
+        Some((name, "latest".to_string()))
     }
 }
 
@@ -830,8 +940,8 @@ fn parse_uv_lock(lock_file: &Path, max_depth: u32) -> Result<Vec<(String, String
 fn parse_pip_compile_output(output: &str) -> Vec<(String, String)> {
     let mut deps = Vec::new();
 
-    for line in output.lines() {
-        if let Some((name, version)) = parse_requirement_line(line) {
+    for line in logical_requirement_lines(output) {
+        if let Some((name, version)) = parse_requirement_line(&line) {
             deps.push((name, version));
         }
     }
@@ -1299,7 +1409,7 @@ mod tests {
         .unwrap();
 
         let config = FeludaConfig::default();
-        let result = analyze_python_licenses(pyproject_toml_path.to_str().unwrap(), &config);
+        let result = analyze_python_licenses(pyproject_toml_path.to_str().unwrap(), &config, false);
         assert!(!result.is_empty());
         assert!(result.iter().any(|info| info.name == "requests"));
         assert!(result.iter().any(|info| info.name == "flask"));
@@ -1313,7 +1423,7 @@ mod tests {
         std::fs::write(&requirements_path, "").unwrap();
 
         let config = FeludaConfig::default();
-        let result = analyze_python_licenses(requirements_path.to_str().unwrap(), &config);
+        let result = analyze_python_licenses(requirements_path.to_str().unwrap(), &config, false);
         assert!(result.is_empty());
     }
 
@@ -1325,7 +1435,7 @@ mod tests {
         std::fs::write(&requirements_path, "# This is a comment\n\n").unwrap();
 
         let config = FeludaConfig::default();
-        let result = analyze_python_licenses(requirements_path.to_str().unwrap(), &config);
+        let result = analyze_python_licenses(requirements_path.to_str().unwrap(), &config, false);
         assert!(result.is_empty());
     }
 
@@ -1341,7 +1451,7 @@ mod tests {
         .unwrap();
 
         let config = FeludaConfig::default();
-        let result = analyze_python_licenses(requirements_path.to_str().unwrap(), &config);
+        let result = analyze_python_licenses(requirements_path.to_str().unwrap(), &config, false);
         // Process packages without explicit versions using transitive resolution
         assert!(!result.is_empty());
         assert!(result.iter().any(|info| info.name == "requests"));
@@ -1352,8 +1462,11 @@ mod tests {
     #[test]
     fn test_fetch_license_for_python_dependency_error_handling() {
         // Test with a definitely non-existent package
-        let result =
-            fetch_license_for_python_dependency("definitely_nonexistent_package_12345", "1.0.0");
+        let result = fetch_license_for_python_dependency(
+            "definitely_nonexistent_package_12345",
+            "1.0.0",
+            false,
+        );
         assert!(result.contains("Unknown") || result.contains("nonexistent"));
     }
 
@@ -1371,6 +1484,115 @@ mod tests {
         assert_eq!(
             parse_requirement_line("django"),
             Some(("django".to_string(), "latest".to_string()))
+        );
+    }
+
+    #[test]
+    fn test_parse_requirement_line_strips_comments_extras_hashes_and_continuations() {
+        assert_eq!(
+            parse_requirement_line("unidecode  # why"),
+            Some(("unidecode".to_string(), "latest".to_string()))
+        );
+        assert_eq!(
+            parse_requirement_line("pyqt5[x]==5.15.10"),
+            Some(("pyqt5".to_string(), "5.15.10".to_string()))
+        );
+        assert_eq!(
+            parse_requirement_line("requests[security, socks]"),
+            Some(("requests".to_string(), "latest".to_string()))
+        );
+        assert_eq!(
+            parse_requirement_line("six==1.16.0  # why"),
+            Some(("six".to_string(), "1.16.0".to_string()))
+        );
+        assert_eq!(
+            parse_requirement_line("six==1.16.0  # not 1.15; see =="),
+            Some(("six".to_string(), "1.16.0".to_string()))
+        );
+        assert_eq!(
+            parse_requirement_line("six==1.16.0 --hash=sha256:8abb2f1d86890a2d"),
+            Some(("six".to_string(), "1.16.0".to_string()))
+        );
+        assert_eq!(
+            parse_requirement_line("six==1.16.0 \\"),
+            Some(("six".to_string(), "1.16.0".to_string()))
+        );
+        // `#` without leading whitespace is part of a URL fragment, not a comment.
+        assert_eq!(
+            parse_requirement_line("pkg @ https://example.com/a.whl#sha256=deadbeef"),
+            Some((
+                "pkg @ https://example.com/a.whl#sha256=deadbeef".to_string(),
+                "latest".to_string()
+            ))
+        );
+        assert_eq!(
+            parse_requirement_line("pkg @ https://example.com/a.whl#sha256=deadbeef  # pinned"),
+            Some((
+                "pkg @ https://example.com/a.whl#sha256=deadbeef".to_string(),
+                "latest".to_string()
+            ))
+        );
+    }
+
+    #[test]
+    fn test_parse_pip_compile_output_with_line_annotations_and_hashes() {
+        let uv_output = "\
+# This file was autogenerated by uv via the following command:
+#    uv pip compile requirements.in --generate-hashes --annotation-style=line
+unidecode==1.3.8 \\
+    --hash=sha256:aaaa \\
+    --hash=sha256:bbbb  # via -r requirements.in
+six==1.16.0  # via -r requirements.in; see ==
+pyqt5[x]==5.15.10 --hash=sha256:cccc
+";
+        assert_eq!(
+            parse_pip_compile_output(uv_output),
+            vec![
+                ("unidecode".to_string(), "1.3.8".to_string()),
+                ("six".to_string(), "1.16.0".to_string()),
+                ("pyqt5".to_string(), "5.15.10".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_read_requirements_handles_multiline_hashes_and_comments() {
+        let temp_dir = TempDir::new().unwrap();
+        let req_path = temp_dir.path().join("requirements.txt");
+        std::fs::write(
+            &req_path,
+            "\
+unidecode  # why
+pyqt5[x]==5.15.10
+six==1.16.0 \\
+    --hash=sha256:8abb2f1d86890a2d \\
+    --hash=sha256:1e61c37477a16264
+",
+        )
+        .unwrap();
+
+        assert_eq!(
+            read_requirements(&req_path, false),
+            vec![
+                ("unidecode".to_string(), "latest".to_string()),
+                ("pyqt5".to_string(), "5.15.10".to_string()),
+                ("six".to_string(), "1.16.0".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_read_requirements_comment_ending_in_backslash_ends_continuation() {
+        let temp_dir = TempDir::new().unwrap();
+        let req_path = temp_dir.path().join("requirements.txt");
+        std::fs::write(&req_path, "six==1.16.0 \\\n    # via foo \\\nunidecode\n").unwrap();
+
+        assert_eq!(
+            read_requirements(&req_path, false),
+            vec![
+                ("six".to_string(), "1.16.0".to_string()),
+                ("unidecode".to_string(), "latest".to_string()),
+            ]
         );
     }
 
