@@ -6,6 +6,7 @@
 //! needs the network.
 
 use std::fs;
+use std::io::{Seek, Write};
 use std::path::Path;
 use std::process::{Command, Output};
 
@@ -279,6 +280,35 @@ fn no_sbom_is_written_without_a_project_it_could_not_read() {
 }
 
 #[test]
+fn no_notice_is_written_without_a_project_it_could_not_read() {
+    let temp = node_next_to_broken_r();
+    let files = || fs::read_dir(temp.path()).unwrap().count();
+    let before = files();
+    // The menu reads its answer from stdin: 1 is NOTICE.
+    let generate = || {
+        let mut answer = tempfile::tempfile().unwrap();
+        answer.write_all(b"1\n").unwrap();
+        answer.rewind().unwrap();
+        command(temp.path(), &["generate"])
+            .stdin(answer)
+            .output()
+            .expect("failed to run feluda")
+    };
+
+    let output = generate();
+    assert_eq!(unread(&output).len(), 1, "{output:?}");
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert_eq!(files(), before, "generate wrote a file");
+
+    fs::remove_file(temp.path().join("renv.lock")).unwrap();
+    let output = generate();
+    assert!(output.status.success(), "{output:?}");
+    let notice = fs::read_to_string(temp.path().join("NOTICE")).unwrap();
+    assert!(notice.contains("left-pad"), "{notice}");
+}
+
+#[test]
 fn a_broken_julia_file_is_reported_and_prevents_sbom() {
     let julia_project = ("Project.toml", "[deps]\n");
     for (file, broken) in [
@@ -304,6 +334,79 @@ fn a_broken_julia_file_is_reported_and_prevents_sbom() {
         assert!(!temp.path().join("sbom.spdx.json").exists());
         assert!(!temp.path().join("sbom.cyclonedx.json").exists());
     }
+}
+
+#[test]
+fn a_broken_julia_workspace_root_is_reported_for_a_member_without_a_manifest() {
+    let manifest = "julia_version = \"1.12.0\"\nmanifest_format = \"2.0\"\n\n[deps]\n";
+    let healthy = "[deps]\n[workspace]\nprojects = [\"docs\"]\n";
+    let temp = project(&[
+        ("Project.toml", healthy),
+        ("Manifest.toml", manifest),
+        ("docs/Project.toml", "[deps]\n"),
+    ]);
+    let member = temp.path().join("docs");
+    assert_clean(&member, "Project.toml");
+
+    let broken = healthy.replacen("[deps]", "[deps", 1);
+    write(temp.path(), &[("Project.toml", &broken)]);
+    assert_fails_on(&member, "Project.toml");
+    let root = fs::canonicalize(temp.path()).unwrap().join("Project.toml");
+    let lines = unread(&feluda(&member, &["--json"]));
+    assert!(
+        lines[0].starts_with(&format!("{}: ", root.display())),
+        "{lines:?}"
+    );
+}
+
+#[test]
+fn a_broken_nested_julia_workspace_is_reported_when_only_the_root_has_a_manifest() {
+    let manifest = "julia_version = \"1.12.0\"\nmanifest_format = \"2.0\"\n\n[deps]\n";
+    let healthy = "[deps]\n[workspace]\nprojects = [\"sub\"]\n";
+    let temp = project(&[
+        (
+            "Project.toml",
+            "[deps]\n[workspace]\nprojects = [\"mid\"]\n",
+        ),
+        ("Manifest.toml", manifest),
+        ("mid/Project.toml", healthy),
+        ("mid/sub/Project.toml", "[deps]\n"),
+    ]);
+    let member = temp.path().join("mid/sub");
+    assert_clean(&member, "Project.toml");
+
+    let broken = healthy.replacen("[deps]", "[deps", 1);
+    write(temp.path(), &[("mid/Project.toml", &broken)]);
+    assert_fails_on(&member, "Project.toml");
+    let mid = fs::canonicalize(temp.path().join("mid")).unwrap();
+    let lines = unread(&feluda(&member, &["--json"]));
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(
+        lines[0].starts_with(&format!("{}: ", mid.join("Project.toml").display())),
+        "{lines:?}"
+    );
+}
+
+#[test]
+fn a_broken_parent_julia_project_is_ignored_without_a_manifest_there_or_above() {
+    let temp = project(&[
+        ("Project.toml", "[deps]\n"),
+        ("mid/Project.toml", "[deps\n"),
+        ("mid/sub/Project.toml", "[deps]\n"),
+    ]);
+    assert_clean(&temp.path().join("mid/sub"), "Project.toml");
+}
+
+#[test]
+fn a_broken_parent_julia_project_is_ignored_when_the_project_has_a_manifest() {
+    let manifest = "julia_version = \"1.12.0\"\nmanifest_format = \"2.0\"\n\n[deps]\n";
+    let temp = project(&[
+        ("Project.toml", "[deps\n"),
+        ("Manifest.toml", manifest),
+        ("docs/Project.toml", "[deps]\n"),
+        ("docs/Manifest.toml", manifest),
+    ]);
+    assert_clean(&temp.path().join("docs"), "Project.toml");
 }
 
 #[test]
@@ -571,4 +674,74 @@ fn a_broken_lockfile_is_reported() {
         );
         assert_fails_on(temp.path(), lockfile);
     }
+}
+
+#[test]
+fn a_broken_central_packages_props_is_reported() {
+    let csproj = "<Project Sdk=\"Microsoft.NET.Sdk\">\n  <PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup>\n  <ItemGroup><PackageReference Include=\"Newtonsoft.Json\" /></ItemGroup>\n</Project>\n";
+    let props = "<Project>\n  <PropertyGroup><ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally></PropertyGroup>\n  <ItemGroup><PackageVersion Include=\"Newtonsoft.Json\" Version=\"13.0.1\" /></ItemGroup>\n</Project>\n";
+    let props_cut = &props[..props.find("<PackageVersion").unwrap() + 10];
+
+    // No Directory.Packages.props: works as before.
+    let none = project(&[("app.csproj", csproj)]);
+    assert_clean(none.path(), "app.csproj");
+
+    // Same directory: healthy is clean, conflict markers and truncated XML fail.
+    let same = project(&[("app.csproj", csproj), ("Directory.Packages.props", props)]);
+    assert_clean(same.path(), "Directory.Packages.props");
+
+    write(
+        same.path(),
+        &[(
+            "Directory.Packages.props",
+            &with_conflict(props, "  <ItemGroup>"),
+        )],
+    );
+    assert_fails_on(same.path(), "Directory.Packages.props");
+
+    write(same.path(), &[("Directory.Packages.props", props_cut)]);
+    assert_fails_on(same.path(), "Directory.Packages.props");
+
+    // Parent directory: nearest broken file is reported.
+    let parent = project(&[
+        ("src/app.csproj", csproj),
+        ("Directory.Packages.props", props),
+    ]);
+    assert_clean(&parent.path().join("src"), "Directory.Packages.props");
+
+    write(
+        parent.path(),
+        &[(
+            "Directory.Packages.props",
+            &with_conflict(props, "  <ItemGroup>"),
+        )],
+    );
+    assert_fails_on(&parent.path().join("src"), "Directory.Packages.props");
+
+    // Nearest Directory.Packages.props shadows a broken one further up.
+    let shadowed = project(&[
+        ("outer/inner/app.csproj", csproj),
+        ("outer/inner/Directory.Packages.props", props),
+        (
+            "outer/Directory.Packages.props",
+            &with_conflict(props, "  <ItemGroup>"),
+        ),
+    ]);
+    assert_clean(
+        &shadowed.path().join("outer/inner"),
+        "Directory.Packages.props",
+    );
+
+    // Project references using `..` resolve to the same broken parent file and report it once.
+    let app_with_refs = "<Project Sdk=\"Microsoft.NET.Sdk\">\n  <PropertyGroup><TargetFramework>net8.0</TargetFramework></PropertyGroup>\n  <ItemGroup>\n    <ProjectReference Include=\"..\\Lib\\Lib.csproj\" />\n    <ProjectReference Include=\"..\\Core\\Core.csproj\" />\n  </ItemGroup>\n</Project>\n";
+    let refs = project(&[
+        ("src/App/App.csproj", app_with_refs),
+        ("src/Lib/Lib.csproj", csproj),
+        ("src/Core/Core.csproj", csproj),
+        (
+            "src/Directory.Packages.props",
+            &with_conflict(props, "  <ItemGroup>"),
+        ),
+    ]);
+    assert_fails_on(&refs.path().join("src/App"), "Directory.Packages.props");
 }

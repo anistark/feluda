@@ -481,8 +481,9 @@ fn parse_gradle_dependencies(content: &str) -> Vec<JavaDependency> {
     .unwrap();
 
     // Match: implementation(group: 'com.example', name: 'lib', version: '1.0')
+    // Also without the parentheses (Groovy), and with `group = "..."` (Kotlin)
     let named_re = Regex::new(
-        r#"(?s)(?:implementation|api|compileOnly|runtimeOnly|annotationProcessor|compile)\s*\(\s*group\s*:\s*['"]([^'"]+)['"]\s*,\s*name\s*:\s*['"]([^'"]+)['"]\s*,\s*version\s*:\s*['"]([^'"]+)['"]\s*\)"#,
+        r#"(?m)(?:^|[{;])\s*(?:implementation|api|compileOnly|runtimeOnly|annotationProcessor|compile)(?:\s*\(|\s)\s*group\s*[:=]\s*['"]([^'"]+)['"]\s*,\s*name\s*[:=]\s*['"]([^'"]+)['"]\s*,\s*version\s*[:=]\s*['"]([^'"]+)['"]"#,
     )
     .unwrap();
 
@@ -1411,6 +1412,55 @@ dependencies {
 "#;
         let deps = parse_gradle_dependencies(content);
         assert!(deps.iter().any(|d| d.artifact_id == "kafka-clients"));
+    }
+
+    #[test]
+    fn test_parse_gradle_dependencies_named_without_parentheses() {
+        let content = r#"
+dependencies {
+    implementation group: 'org.apache.kafka', name: 'kafka-clients', version: '3.4.0'
+    api group: "com.itextpdf", name: "itextpdf", version: "5.5.13.3"
+    compileOnly group: 'org.projectlombok',
+        name: 'lombok',
+        version: '1.18.24'
+    runtimeOnly (group: 'com.h2database', name: 'h2', version: '2.2.224')
+    // implementation group: 'commented', name: 'out', version: '1.0'
+    testImplementation group: 'junit', name: 'junit', version: '4.13.2'
+}
+"#;
+        let found: Vec<String> = parse_gradle_dependencies(content)
+            .iter()
+            .map(|d| format!("{}:{}:{}", d.group_id, d.artifact_id, d.version))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                "org.apache.kafka:kafka-clients:3.4.0",
+                "com.itextpdf:itextpdf:5.5.13.3",
+                "org.projectlombok:lombok:1.18.24",
+                "com.h2database:h2:2.2.224",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_parse_gradle_dependencies_named_kotlin() {
+        let content = r#"
+dependencies {
+    implementation(group = "com.itextpdf", name = "itextpdf", version = "5.5.13.3")
+}
+"#;
+        let deps = parse_gradle_dependencies(content);
+        assert_eq!(deps.len(), 1);
+        assert_eq!(deps[0].artifact_id, "itextpdf");
+        assert_eq!(deps[0].version, "5.5.13.3");
+    }
+
+    #[test]
+    fn test_parse_gradle_dependencies_named_on_one_line() {
+        let content = "dependencies { implementation(group: 'a', name: 'b', version: '1'); api group: 'c', name: 'd', version: '2' }";
+        let deps = parse_gradle_dependencies(content);
+        assert_eq!(deps.len(), 2);
     }
 
     #[test]
