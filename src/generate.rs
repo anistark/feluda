@@ -1,5 +1,5 @@
 use crate::cli::with_spinner;
-use crate::debug::{log, log_debug, LogLevel};
+use crate::debug::{log, log_debug, FeludaResult, LogLevel};
 use crate::licenses::{
     detect_project_license, is_license_compatible, read_license_text_in_dir, LicenseCompatibility,
     LicenseInfo,
@@ -1455,7 +1455,7 @@ pub fn handle_generate_command(
     path: String,
     language: Option<String>,
     project_license: Option<String>,
-) {
+) -> FeludaResult<()> {
     log(
         LogLevel::Info,
         &format!(
@@ -1515,9 +1515,11 @@ pub fn handle_generate_command(
                 LogLevel::Error,
                 &format!("Failed to parse dependencies: {e}"),
             );
-            return;
+            return Err(e);
         }
     };
+    // A NOTICE that is missing a project looks complete to whoever receives it.
+    crate::unreadable::ensure_none()?;
 
     crate::clearlydefined::resolve_unknown_licenses(&mut analyzed_data, false);
 
@@ -1551,7 +1553,7 @@ pub fn handle_generate_command(
             "⚠️".yellow().bold(),
             "No dependencies found. Cannot generate files without dependency data.".yellow()
         );
-        return;
+        return Ok(());
     }
 
     println!(
@@ -1576,6 +1578,7 @@ pub fn handle_generate_command(
             log(LogLevel::Info, "User cancelled generate operation");
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1686,7 +1689,8 @@ mod tests {
     fn test_handle_generate_command_empty_data() {
         let temp_dir = TempDir::new().unwrap();
         let path = temp_dir.path().to_str().unwrap();
-        handle_generate_command(path.to_string(), None, None);
+        // Not unwrapped: another test's scan can record a broken file in the shared list.
+        let _ = handle_generate_command(path.to_string(), None, None);
     }
 
     #[test]
@@ -2051,7 +2055,8 @@ mod tests {
         let temp_dir = tempfile::TempDir::new().unwrap();
         let path = temp_dir.path().to_str().unwrap();
 
-        handle_generate_command(path.to_string(), None, None);
+        // Not unwrapped: another test's scan can record a broken file in the shared list.
+        let _ = handle_generate_command(path.to_string(), None, None);
     }
 
     #[test]

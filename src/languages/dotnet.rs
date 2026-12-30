@@ -205,6 +205,7 @@ fn parse_csproj_file(csproj_path: &str) -> Result<Vec<NuGetPackage>, String> {
         &format!("Parsing .csproj file: {csproj_path}"),
     );
     crate::unreadable::check(Path::new(csproj_path));
+    check_central_packages(Path::new(csproj_path));
 
     let content =
         fs::read_to_string(csproj_path).map_err(|e| format!("Failed to read .csproj file: {e}"))?;
@@ -241,6 +242,20 @@ fn parse_csproj_file(csproj_path: &str) -> Result<Vec<NuGetPackage>, String> {
         &format!("Found {} packages in .csproj", packages.len()),
     );
     Ok(packages)
+}
+
+fn check_central_packages(csproj_path: &Path) {
+    let Some(dir) = csproj_path.parent() else {
+        return;
+    };
+    let dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    for ancestor in dir.ancestors() {
+        let candidate = ancestor.join("Directory.Packages.props");
+        if candidate.is_file() {
+            crate::unreadable::check(&candidate);
+            break;
+        }
+    }
 }
 
 fn parse_project_references(content: &str, base_dir: &Path) -> Result<Vec<String>, String> {
