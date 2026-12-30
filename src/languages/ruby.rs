@@ -20,7 +20,11 @@ struct RubyDependency {
     version: String,
 }
 
-pub fn analyze_ruby_licenses(file_path: &str, config: &FeludaConfig) -> Vec<LicenseInfo> {
+pub fn analyze_ruby_licenses(
+    file_path: &str,
+    config: &FeludaConfig,
+    no_local: bool,
+) -> Vec<LicenseInfo> {
     log(
         LogLevel::Info,
         &format!("Analyzing Ruby dependencies from: {file_path}"),
@@ -64,7 +68,7 @@ pub fn analyze_ruby_licenses(file_path: &str, config: &FeludaConfig) -> Vec<Lice
 
     deps.par_iter()
         .map(|dep| {
-            let license = fetch_ruby_license(&dep.name, &dep.version);
+            let license = fetch_ruby_license(&dep.name, &dep.version, no_local);
             let is_restrictive =
                 is_license_restrictive(&Some(license.clone()), &known_licenses, config.strict);
 
@@ -189,7 +193,7 @@ fn clean_gem_version(constraint: &str) -> String {
 // RUBYGEMS LICENSE LOOKUP
 // =============================================================================
 
-pub(crate) fn fetch_ruby_license(name: &str, version: &str) -> String {
+pub(crate) fn fetch_ruby_license(name: &str, version: &str, no_local: bool) -> String {
     if !version.is_empty() {
         if let Some(license) = fetch_license_for_version(name, version) {
             return license;
@@ -200,8 +204,14 @@ pub(crate) fn fetch_ruby_license(name: &str, version: &str) -> String {
         return license;
     }
 
-    // Local fallback: probe the installed gem's bundled LICENSE/COPYING files.
-    fetch_from_local_gem(name, version).unwrap_or_else(|| "Unknown".to_string())
+    if !no_local {
+        // Local fallback: probe the installed gem's bundled LICENSE/COPYING files.
+        if let Some(license) = fetch_from_local_gem(name, version) {
+            return license;
+        }
+    }
+
+    "Unknown".to_string()
 }
 
 /// Probe locally installed gems for a bundled license file.
