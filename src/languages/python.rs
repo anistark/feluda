@@ -626,7 +626,10 @@ fn logical_requirement_lines(text: &str) -> Vec<String> {
     for raw in text.lines() {
         let raw = raw.strip_suffix('\r').unwrap_or(raw);
         if continuing {
-            if let Some(prefix) = raw.strip_suffix('\\') {
+            if raw.trim_start().starts_with('#') {
+                lines.push(std::mem::take(&mut current));
+                continuing = false;
+            } else if let Some(prefix) = raw.strip_suffix('\\') {
                 current.push_str(prefix);
             } else {
                 current.push_str(raw);
@@ -1555,6 +1558,21 @@ six==1.16.0 \\
                 ("unidecode".to_string(), "latest".to_string()),
                 ("pyqt5".to_string(), "5.15.10".to_string()),
                 ("six".to_string(), "1.16.0".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_read_requirements_comment_ending_in_backslash_ends_continuation() {
+        let temp_dir = TempDir::new().unwrap();
+        let req_path = temp_dir.path().join("requirements.txt");
+        std::fs::write(&req_path, "six==1.16.0 \\\n    # via foo \\\nunidecode\n").unwrap();
+
+        assert_eq!(
+            read_requirements(&req_path, false),
+            vec![
+                ("six".to_string(), "1.16.0".to_string()),
+                ("unidecode".to_string(), "latest".to_string()),
             ]
         );
     }
