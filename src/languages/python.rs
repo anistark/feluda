@@ -699,22 +699,6 @@ fn strip_requirement_options(line: &str) -> &str {
     line.trim_end()
 }
 
-/// Remove `[extra,...]` brackets from a requirement name while preserving any trailing URL.
-fn strip_requirement_extras(name: &str) -> String {
-    if let Some(start) = name.find('[') {
-        if let Some(rel_end) = name[start..].find(']') {
-            let before = name[..start].trim_end();
-            let after = name[start + rel_end + 1..].trim_start();
-            return if after.is_empty() {
-                before.to_string()
-            } else {
-                format!("{before} {after}")
-            };
-        }
-    }
-    name.trim().to_string()
-}
-
 fn requirement_include(line: &str) -> Option<&str> {
     let value = line.strip_prefix("-r").or_else(|| {
         let rest = line.strip_prefix("--requirement")?;
@@ -724,6 +708,38 @@ fn requirement_include(line: &str) -> Option<&str> {
     let value = strip_requirement_comment(value);
     let path = value.trim().trim_matches(['\'', '"']);
     (!path.is_empty()).then_some(path)
+}
+
+/// Version reported for the specifier part of a requirement. An exact pin wins,
+/// then the lower bound, then any other bound. A range therefore reports the
+/// same version in either order (`>=1.0,<2` and `<2,>=1.0` both give `1.0`).
+/// Specifiers that name no version (`!=1.0`, a direct URL) give `latest`.
+fn requirement_version(spec: &str) -> String {
+    let mut bounds: Vec<(&str, String)> = Vec::new();
+    for clause in spec.split(',') {
+        let clause = clause.trim().trim_matches(['(', ')']).trim();
+        for op in ["===", "==", ">=", "<=", "!=", "~=", ">", "<"] {
+            if let Some(version) = clause.strip_prefix(op) {
+                let version = version
+                    .trim()
+                    .trim_matches('"')
+                    .trim_matches('\'')
+                    .replace(['^', '~'], "");
+                if !version.is_empty() {
+                    bounds.push((op, version));
+                }
+                break;
+            }
+        }
+    }
+
+    for op in ["===", "==", ">=", ">", "~=", "<=", "<"] {
+        if let Some((_, version)) = bounds.iter().find(|(found, _)| *found == op) {
+            return version.clone();
+        }
+    }
+
+    "latest".to_string()
 }
 
 /// Parse a requirement line from requirements.txt supporting various formats
@@ -762,34 +778,30 @@ fn parse_requirement_line(line: &str) -> Option<(String, String)> {
         );
     }
 
-    // Handle various requirement formats on the base requirement
-    if let Some((name, version)) = base_req
-        .split_once("==")
-        .or_else(|| base_req.split_once(">="))
-        .or_else(|| base_req.split_once(">"))
-        .or_else(|| base_req.split_once("~="))
-        .or_else(|| base_req.split_once("<="))
-        .or_else(|| base_req.split_once("<"))
-    {
-        let name = strip_requirement_extras(name);
-        if name.is_empty() {
-            return None;
-        }
-        let version = version
-            .trim()
-            .trim_matches('"')
-            .trim_matches('\'')
-            .replace("^", "")
-            .replace("~", "");
-        Some((name, version))
-    } else {
-        // Package name without version (with or without marker)
-        let name = strip_requirement_extras(base_req);
-        if name.is_empty() {
-            return None;
-        }
-        Some((name, "latest".to_string()))
+    // A package name can only hold letters, digits, `.`, `-` and `_`, so read
+    // it first; everything after it is the version specifier.
+    let name_end = base_req
+        .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')))
+        .unwrap_or(base_req.len());
+    let name = &base_req[..name_end];
+    if name.is_empty() {
+        return None;
     }
+
+    let mut rest = base_req[name_end..].trim_start();
+    // Skip extras such as the `[security]` in `requests[security]>=2.0`.
+    if rest.starts_with('[') {
+        if let Some(end) = rest.find(']') {
+            rest = rest[end + 1..].trim_start();
+        }
+    }
+
+    // A URL or a path (`git+https://...`, `../pkg`) isn't a name with a specifier.
+    if !rest.is_empty() && !rest.starts_with(['=', '<', '>', '!', '~', '@', '(', '#']) {
+        return Some((base_req.to_string(), "latest".to_string()));
+    }
+
+    Some((name.to_string(), requirement_version(rest)))
 }
 
 /// Resolve all Python dependencies (direct + transitive) with configurable depth
@@ -1520,18 +1532,58 @@ mod tests {
         // `#` without leading whitespace is part of a URL fragment, not a comment.
         assert_eq!(
             parse_requirement_line("pkg @ https://example.com/a.whl#sha256=deadbeef"),
-            Some((
-                "pkg @ https://example.com/a.whl#sha256=deadbeef".to_string(),
-                "latest".to_string()
-            ))
+            Some(("pkg".to_string(), "latest".to_string()))
         );
         assert_eq!(
             parse_requirement_line("pkg @ https://example.com/a.whl#sha256=deadbeef  # pinned"),
-            Some((
-                "pkg @ https://example.com/a.whl#sha256=deadbeef".to_string(),
-                "latest".to_string()
-            ))
+            Some(("pkg".to_string(), "latest".to_string()))
         );
+    }
+
+    #[test]
+    fn test_parse_requirement_line_keeps_specifiers_out_of_the_name() {
+        let cases = [
+            ("unidecode!=1.0", "unidecode", "latest"),
+            ("unidecode<=1.3.8,>=1.0", "unidecode", "1.0"),
+            ("unidecode<2,>=1.0", "unidecode", "1.0"),
+            ("unidecode>=1.0,==1.3.*", "unidecode", "1.3.*"),
+            ("unidecode (>=1.0)", "unidecode", "1.0"),
+            (
+                "unidecode @ https://files.pythonhosted.org/packages/Unidecode-1.3.8-py3-none-any.whl",
+                "unidecode",
+                "latest",
+            ),
+            ("unidecode>=1.0,<2", "unidecode", "1.0"),
+            ("unidecode>=1.0,!=1.1", "unidecode", "1.0"),
+            ("unidecode===1.3.8", "unidecode", "1.3.8"),
+            ("onnxscript!=0.3.2", "onnxscript", "latest"),
+            ("requests[security]>=2.0", "requests", "2.0"),
+            (
+                "unidecode!=1.0; python_version >= '3.8'",
+                "unidecode",
+                "latest",
+            ),
+            (
+                "unidecode>=1.0; python_version >= '3.8'",
+                "unidecode",
+                "1.0",
+            ),
+            // A URL or a path is not a name with a specifier.
+            (
+                "git+https://github.com/psf/requests.git@main",
+                "git+https://github.com/psf/requests.git@main",
+                "latest",
+            ),
+            ("../mypkg", "../mypkg", "latest"),
+            ("file:///opt/mypkg", "file:///opt/mypkg", "latest"),
+        ];
+        for (line, name, version) in cases {
+            assert_eq!(
+                parse_requirement_line(line),
+                Some((name.to_string(), version.to_string())),
+                "{line}"
+            );
+        }
     }
 
     #[test]
@@ -1679,10 +1731,10 @@ six==1.16.0 \\
         );
 
         // Test with multiple version constraints and markers
-        // Note: We keep the full version string when there are multiple constraints
+        // The lower bound is the version, in either order (#347)
         assert_eq!(
             parse_requirement_line("scipy>=1.7,<2.0; python_version >= '3.9'"),
-            Some(("scipy".to_string(), "1.7,<2.0".to_string()))
+            Some(("scipy".to_string(), "1.7".to_string()))
         );
     }
 
