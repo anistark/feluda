@@ -1645,19 +1645,31 @@ replace (
         let go_mod = temp.path().join("go.mod");
         std::fs::write(
             &go_mod,
-            r#"module example.com/app
+            r#"module example.invalid/app
 
 go 1.21
 
-require github.com/pkg/errors v0.9.1
+require example.invalid/orig v0.9.1
 
-replace github.com/pkg/errors => github.com/juju/errors v1.0.0
+replace example.invalid/orig => example.invalid/fork v1.0.0
 "#,
         )
         .unwrap();
 
         let cfg = crate::config::FeludaConfig::default();
         let deps = resolve_go_mod_dependencies(go_mod.to_str().unwrap(), &cfg);
+        assert_eq!(
+            deps,
+            vec![("example.invalid/fork".to_string(), "v1.0.0".to_string())]
+        );
+    }
+
+    #[test]
+    fn test_apply_go_replaces_on_go_mod_graph_output() {
+        let graph_output = "example.com/app github.com/pkg/errors@v0.9.1\n";
+        let replaces =
+            parse_go_replaces("replace github.com/pkg/errors => github.com/juju/errors v1.0.0\n");
+        let deps = apply_go_replaces(parse_go_mod_graph_output(graph_output, 5), &replaces);
         assert_eq!(
             deps,
             vec![("github.com/juju/errors".to_string(), "v1.0.0".to_string())]
