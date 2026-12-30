@@ -315,18 +315,21 @@ fn project_in(dir: &Path) -> Option<Table> {
     fs::read_to_string(project_file(dir)?).ok()?.parse().ok()
 }
 
-/// Record every broken project file above `project_dir` that has a manifest next to it.
+/// Record every broken project file above `project_dir` that has a manifest next to it or in a
+/// directory above it.
 ///
-/// A broken workspace root can't say which members it lists, so it looks like no root at all. Only
-/// call this for a project without a manifest: one that has its own doesn't need the root's.
+/// A broken workspace root can't say which members it lists, so it looks like no root at all, and a
+/// broken nested workspace hides the root above it. Only call this for a project without a manifest:
+/// one that has its own doesn't need the root's.
 fn check_parent_projects(project_dir: &Path) {
     let Ok(project_dir) = fs::canonicalize(project_dir) else {
         return;
     };
-    for dir in project_dir.ancestors().skip(1) {
-        if find_manifest(dir).is_none() {
-            continue;
-        }
+    let parents: Vec<&Path> = project_dir.ancestors().skip(1).collect();
+    let Some(topmost) = parents.iter().rposition(|dir| find_manifest(dir).is_some()) else {
+        return;
+    };
+    for dir in &parents[..=topmost] {
         if let Some(project) = project_file(dir) {
             crate::unreadable::check(&project);
         }

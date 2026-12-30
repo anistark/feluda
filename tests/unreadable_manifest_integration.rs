@@ -360,6 +360,44 @@ fn a_broken_julia_workspace_root_is_reported_for_a_member_without_a_manifest() {
 }
 
 #[test]
+fn a_broken_nested_julia_workspace_is_reported_when_only_the_root_has_a_manifest() {
+    let manifest = "julia_version = \"1.12.0\"\nmanifest_format = \"2.0\"\n\n[deps]\n";
+    let healthy = "[deps]\n[workspace]\nprojects = [\"sub\"]\n";
+    let temp = project(&[
+        (
+            "Project.toml",
+            "[deps]\n[workspace]\nprojects = [\"mid\"]\n",
+        ),
+        ("Manifest.toml", manifest),
+        ("mid/Project.toml", healthy),
+        ("mid/sub/Project.toml", "[deps]\n"),
+    ]);
+    let member = temp.path().join("mid/sub");
+    assert_clean(&member, "Project.toml");
+
+    let broken = healthy.replacen("[deps]", "[deps", 1);
+    write(temp.path(), &[("mid/Project.toml", &broken)]);
+    assert_fails_on(&member, "Project.toml");
+    let mid = fs::canonicalize(temp.path().join("mid")).unwrap();
+    let lines = unread(&feluda(&member, &["--json"]));
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(
+        lines[0].starts_with(&format!("{}: ", mid.join("Project.toml").display())),
+        "{lines:?}"
+    );
+}
+
+#[test]
+fn a_broken_parent_julia_project_is_ignored_without_a_manifest_there_or_above() {
+    let temp = project(&[
+        ("Project.toml", "[deps]\n"),
+        ("mid/Project.toml", "[deps\n"),
+        ("mid/sub/Project.toml", "[deps]\n"),
+    ]);
+    assert_clean(&temp.path().join("mid/sub"), "Project.toml");
+}
+
+#[test]
 fn a_broken_parent_julia_project_is_ignored_when_the_project_has_a_manifest() {
     let manifest = "julia_version = \"1.12.0\"\nmanifest_format = \"2.0\"\n\n[deps]\n";
     let temp = project(&[
