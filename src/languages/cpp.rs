@@ -519,17 +519,21 @@ fn parse_conanfile_py(conanfile_path: &Path) -> Result<Vec<(String, String)>, St
 
     // `requires = ...` takes one string, or several with or without brackets around them.
     let attribute_regex = Regex::new(
-        r#"(?m)^[ \t]*requires[ \t]*=[ \t]*(?:[\[(]((?:[\s,]|#[^\n]*|"[^"\n]*"|'[^'\n]*')*)|((?:[ \t,]|"[^"\n]*"|'[^'\n]*')+))"#,
+        r#"(?m)^[ \t]*requires[ \t]*=[ \t]*(?:\[((?:"[^"\n]*"|'[^'\n]*'|#[^\n]*|[^\]"'#])*)|\(((?:"[^"\n]*"|'[^'\n]*'|#[^\n]*|\((?:"[^"\n]*"|'[^'\n]*'|#[^\n]*|[^)"'#])*\)|[^()"'#])*)|((?:[ \t,]|"[^"\n]*"|'[^'\n]*')+))"#,
     )
     .map_err(|e| format!("Failed to compile requires regex: {e}"))?;
     let string_regex = Regex::new(r#"#[^\n]*|["']([^"'\n]+)["']"#)
         .map_err(|e| format!("Failed to compile dependency regex: {e}"))?;
-    let call_regex = Regex::new(r#"(?m)^[^#\n]*?\bself\.requires\(\s*["']([^"'\n]+)["']"#)
+    let call_regex = Regex::new(r#"(?m)^[^#\n]*?\bself\.requires\s*\(\s*["']([^"'\n]+)["']"#)
         .map_err(|e| format!("Failed to compile requires call regex: {e}"))?;
 
     let mut references = Vec::new();
     for attribute in attribute_regex.captures_iter(&content) {
-        if let Some(list) = attribute.get(1).or_else(|| attribute.get(2)) {
+        if let Some(list) = attribute
+            .get(1)
+            .or_else(|| attribute.get(2))
+            .or_else(|| attribute.get(3))
+        {
             references.extend(
                 string_regex
                     .captures_iter(list.as_str())
@@ -866,7 +870,7 @@ cmake
     #[test]
     fn test_parse_conanfile_py_requirements_method() {
         let body = r#"    def requirements(self):
-        self.requires("readline/8.1.2")
+        self.requires ("readline/8.1.2")
         self.requires('zlib/1.2.13@', transitive_headers=True)
         # self.requires("commented/1.0")
         if self.settings.os == "Linux":
@@ -904,6 +908,23 @@ cmake
             conanfile_py_dependencies("    requires = \"zlib/1.2.13\"\n"),
             ["zlib/1.2.13"]
         );
+    }
+
+    #[test]
+    fn test_parse_conanfile_py_requires_with_other_items() {
+        for body in [
+            "    requires = [\"zlib/1.2.13\", EXTRA, \"readline/8.1.2\"]\n",
+            "    requires = [f\"zlib/{V}\", \"readline/8.1.2\"]\n",
+            "    requires = [\"zlib/%s\" % V, \"readline/8.1.2\"]\n",
+            "    requires = [(\"readline/8.1.2\", \"private\"), \"zlib/1.2.13\"]\n",
+            "    requires = ((\"readline/8.1.2\", \"private\"), \"zlib/1.2.13\")\n",
+        ] {
+            let dependencies = conanfile_py_dependencies(body);
+            assert!(
+                dependencies.contains(&"readline/8.1.2".to_string()),
+                "{body}{dependencies:?}"
+            );
+        }
     }
 
     #[test]
