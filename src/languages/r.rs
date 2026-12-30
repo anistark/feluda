@@ -332,14 +332,78 @@ fn fetch_license_from_r_universe(name: &str) -> Option<String> {
     Some(license.to_string())
 }
 
-/// Probe installed R packages for a bundled license file.
+/// Probe installed R packages for their declared license.
 ///
 /// Installed packages live at `<lib>/<name>/`, where the library paths come from R's
 /// `.libPaths()` (via `Rscript`) plus the `R_LIBS_USER`/`R_LIBS`/`R_LIBS_SITE` env vars.
+/// Reads the `License` field from `<lib>/<name>/DESCRIPTION` first (matching R-universe),
+/// and falls back to bundled LICENSE/COPYING files only when that field is missing or is
+/// just a `file LICENSE` pointer.
 fn fetch_from_local_r_library(libraries: &[PathBuf], name: &str) -> Option<String> {
-    libraries
-        .iter()
-        .find_map(|lib| detect_license_in_dir(&lib.join(name)))
+    libraries.iter().find_map(|lib| {
+        let pkg_dir = lib.join(name);
+        if let Ok(content) = fs::read_to_string(pkg_dir.join("DESCRIPTION")) {
+            if let Some(license) = license_from_r_description(&content) {
+                return Some(license);
+            }
+        }
+        detect_license_in_dir(&pkg_dir)
+    })
+}
+
+/// Extract the `License` field from an installed R package's DCF `DESCRIPTION` file.
+///
+/// Returns `None` when the field is absent, empty, or only points to a license file
+/// (e.g. `file LICENSE`) without naming the license itself.
+fn license_from_r_description(content: &str) -> Option<String> {
+    let mut current_field = String::new();
+    let mut current_value = String::new();
+    let mut found: Option<String> = None;
+
+    for line in content.lines() {
+        if line.starts_with(' ') || line.starts_with('\t') {
+            if !current_field.is_empty() {
+                current_value.push(' ');
+                current_value.push_str(line.trim());
+            }
+        } else if let Some((field, value)) = line.split_once(':') {
+            if current_field.eq_ignore_ascii_case("license") {
+                found = Some(std::mem::take(&mut current_value));
+                break;
+            }
+            current_field = field.trim().to_string();
+            current_value = value.trim().to_string();
+        }
+    }
+
+    if found.is_none() && current_field.eq_ignore_ascii_case("license") {
+        found = Some(current_value);
+    }
+
+    let normalized = found?.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.is_empty() || is_file_only_r_license(&normalized) {
+        return None;
+    }
+    Some(normalized)
+}
+
+/// True when every component of an R `License` field is just a `file ...` pointer.
+fn is_file_only_r_license(value: &str) -> bool {
+    let mut saw_part = false;
+    for part in value.split(['|', '+']) {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        saw_part = true;
+        if !part
+            .get(..5)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file "))
+        {
+            return false;
+        }
+    }
+    saw_part
 }
 
 /// R library directories, from `.libPaths()` and the standard `R_LIBS*` env vars.
@@ -443,6 +507,44 @@ Suggests:
                 None
             );
         });
+    }
+
+    #[test]
+    fn test_fetch_from_local_r_library_prefers_description_over_license_file() {
+        let temp_dir = TempDir::new().unwrap();
+        let pkg_dir = temp_dir.path().join("bs4Dash");
+        fs::create_dir_all(&pkg_dir).unwrap();
+        fs::write(
+            pkg_dir.join("DESCRIPTION"),
+            "Package: bs4Dash\nVersion: 2.3.4\nLicense: GPL (>= 2) | file LICENSE\n",
+        )
+        .unwrap();
+        fs::write(pkg_dir.join("LICENSE"), "MIT License\n\nCopyright (c) 2024").unwrap();
+
+        let libraries = vec![temp_dir.path().to_path_buf()];
+        assert_eq!(
+            fetch_from_local_r_library(&libraries, "bs4Dash"),
+            Some("GPL (>= 2) | file LICENSE".to_string())
+        );
+
+        // When DESCRIPTION only points to `file LICENSE`, fall back to the LICENSE file.
+        let file_only_dir = temp_dir.path().join("customPkg");
+        fs::create_dir_all(&file_only_dir).unwrap();
+        fs::write(
+            file_only_dir.join("DESCRIPTION"),
+            "Package: customPkg\nVersion: 1.0.0\nLicense: file LICENSE\n",
+        )
+        .unwrap();
+        fs::write(
+            file_only_dir.join("LICENSE"),
+            "MIT License\n\nCopyright (c) 2024",
+        )
+        .unwrap();
+
+        assert_eq!(
+            fetch_from_local_r_library(&libraries, "customPkg"),
+            Some("MIT".to_string())
+        );
     }
 
     #[test]
