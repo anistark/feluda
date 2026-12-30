@@ -800,6 +800,23 @@ pub fn is_license_restrictive(
             &known_licenses.keys().collect::<Vec<_>>(),
         );
 
+        // `GPL-3 | file LICENSE` has no id, and the file can't be read from here, so the entry is
+        // classified by the license it names. A definition for the whole text still wins.
+        let named = spdx::named_beside_license_file(license_str)
+            .filter(|_| custom_license_restrictiveness(license_str, &config).is_none());
+        if let Some(named) = named {
+            let restrictive = spdx::expression_is_restrictive(&spdx::parse(&named), &|id| {
+                is_single_license_restrictive(id, known_licenses, &config, strict)
+            });
+            if restrictive {
+                log(
+                    LogLevel::Warn,
+                    &format!("License {license_str} is restrictive, it names {named}"),
+                );
+                return true;
+            }
+        }
+
         // A parenthesis makes a title look compound: "GNU Library or Lesser General Public
         // License (LGPL)" is one license, and is classified whole.
         let one_title = spdx::unversioned_gnu_license(license_str).is_some();
@@ -2325,6 +2342,39 @@ mod tests {
             &offline,
             false
         ));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_gnu_licenses_with_a_license_file_are_restrictive() {
+        let registry = registry_with(&[
+            ("GPL-2.0", &["disclose-source"]),
+            ("GPL-3.0", &["disclose-source"]),
+            ("AGPL-3.0", &["disclose-source", "network-use-disclosure"]),
+            ("LGPL-3.0", &["disclose-source"]),
+            ("MIT", &["include-copyright"]),
+        ]);
+        let restrictive =
+            |text: &str| is_license_restrictive(&Some(text.to_string()), &registry, false);
+        for license in ["GPL-2", "GPL-3", "AGPL-3", "LGPL-3", "GPL (>= 2)"] {
+            for file in ["| file LICENSE", "+ file LICENSE", "+ file LICENCE"] {
+                let text = format!("{license} {file}");
+                assert!(restrictive(&text), "{text}");
+            }
+        }
+        for text in [
+            "MIT + file LICENSE",
+            "GPL-2 | MIT + file LICENSE",
+            "GPL-3 | MIT | file LICENSE",
+            "file LICENSE",
+        ] {
+            assert!(!restrictive(text), "{text}");
+        }
+
+        // The reported text stays as written.
+        let mut findings = vec![finding("ergm", "GPL-3 + file LICENSE")];
+        normalize_findings(&mut findings, false);
+        assert_eq!(findings[0].license.as_deref(), Some("GPL-3 + file LICENSE"));
     }
 
     #[test]
