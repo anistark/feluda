@@ -76,6 +76,8 @@ pub struct FeludaConfig {
     #[serde(default)]
     pub maven: MavenConfig,
     #[serde(default)]
+    pub conan: ConanConfig,
+    #[serde(default)]
     pub sbom: SbomConfig,
     #[serde(default)]
     pub timeouts: TimeoutConfig,
@@ -230,6 +232,33 @@ impl Default for MavenConfig {
 
 fn default_maven_endpoint() -> String {
     "https://repo1.maven.org/maven2".to_string()
+}
+
+/// Configuration for the Conan Center v2 API that Conan recipe lookups read.
+///
+/// `endpoint` can point at a mirror or proxy of Conan Center. As with the rest of Feluda's
+/// configuration, `FELUDA_CONAN_ENDPOINT` overrides `.feluda.toml`.
+///
+/// ```toml
+/// [conan]
+/// endpoint = "https://conan.internal/artifactory/api/conan/conan-center"
+/// ```
+#[derive(Debug, Deserialize, Serialize, Clone)]
+pub struct ConanConfig {
+    #[serde(default = "default_conan_endpoint")]
+    pub endpoint: String,
+}
+
+impl Default for ConanConfig {
+    fn default() -> Self {
+        Self {
+            endpoint: default_conan_endpoint(),
+        }
+    }
+}
+
+fn default_conan_endpoint() -> String {
+    "https://center2.conan.io".to_string()
 }
 
 /// How long a network request or an external command may take, in seconds.
@@ -913,6 +942,34 @@ max_depth = 5"#,
     }
 
     #[test]
+    fn test_conan_endpoint_from_toml_and_env() {
+        temp_env::with_var("FELUDA_CONAN_ENDPOINT", None::<&str>, || {
+            let dir = setup();
+            std::env::set_current_dir(dir.path()).unwrap();
+
+            let config = load_config().unwrap();
+            assert_eq!(config.conan.endpoint, "https://center2.conan.io");
+
+            fs::write(
+                ".feluda.toml",
+                "[conan]\nendpoint = \"https://conan.example.test\"\n",
+            )
+            .unwrap();
+            let config = load_config().unwrap();
+            assert_eq!(config.conan.endpoint, "https://conan.example.test");
+
+            temp_env::with_var(
+                "FELUDA_CONAN_ENDPOINT",
+                Some("https://conan-env.example.test"),
+                || {
+                    let config = load_config().unwrap();
+                    assert_eq!(config.conan.endpoint, "https://conan-env.example.test");
+                },
+            );
+        });
+    }
+
+    #[test]
     fn test_concurrency_from_toml_and_env() {
         temp_env::with_var("FELUDA_DEPENDENCIES_CONCURRENCY", None::<&str>, || {
             let dir = setup();
@@ -1198,6 +1255,7 @@ restrictive = ["TOML-LICENSE-1", "TOML-LICENSE-2"]"#,
             clearlydefined: ClearlyDefinedConfig::default(),
             osi: OsiConfig::default(),
             maven: MavenConfig::default(),
+            conan: ConanConfig::default(),
             sbom: SbomConfig::default(),
             timeouts: TimeoutConfig::default(),
             strict: false,
@@ -1587,6 +1645,7 @@ match_all = ["Cal.com, Inc."]
             clearlydefined: ClearlyDefinedConfig::default(),
             osi: OsiConfig::default(),
             maven: MavenConfig::default(),
+            conan: ConanConfig::default(),
             sbom: SbomConfig::default(),
             timeouts: TimeoutConfig::default(),
             strict: false,
@@ -1610,6 +1669,7 @@ match_all = ["Cal.com, Inc."]
             clearlydefined: ClearlyDefinedConfig::default(),
             osi: OsiConfig::default(),
             maven: MavenConfig::default(),
+            conan: ConanConfig::default(),
             sbom: SbomConfig::default(),
             timeouts: TimeoutConfig::default(),
             strict: false,
@@ -1638,6 +1698,7 @@ match_all = ["Cal.com, Inc."]
             clearlydefined: ClearlyDefinedConfig::default(),
             osi: OsiConfig::default(),
             maven: MavenConfig::default(),
+            conan: ConanConfig::default(),
             sbom: SbomConfig::default(),
             timeouts: TimeoutConfig::default(),
             strict: false,
@@ -2083,6 +2144,7 @@ reason = "All versions ignored"
             clearlydefined: ClearlyDefinedConfig::default(),
             osi: OsiConfig::default(),
             maven: MavenConfig::default(),
+            conan: ConanConfig::default(),
             sbom: SbomConfig::default(),
             timeouts: TimeoutConfig::default(),
             strict: false,

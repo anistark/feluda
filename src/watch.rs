@@ -27,6 +27,7 @@ fn scan_once(config: &CheckConfig) {
     // downloaded since the last pass, or an edited `[maven] endpoint`, is otherwise answered from a
     // cache filled before it existed.
     crate::languages::java::reset_maven_caches();
+    crate::languages::cpp::reset_conan_caches();
 
     match analyze_dependencies(config) {
         Ok((mut analyzed_data, project_license)) => {
