@@ -1254,16 +1254,883 @@ fn extract_first_call_string_arg(
     None
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ConanOptionValue {
+    Bool(bool),
+    Str(String),
+    Int(i64),
+    None,
+}
+
+impl ConanOptionValue {
+    fn is_truthy(&self) -> bool {
+        match self {
+            Self::Bool(b) => *b,
+            Self::Str(s) => !s.is_empty(),
+            Self::Int(n) => *n != 0,
+            Self::None => false,
+        }
+    }
+}
+
+/// Strip `# ...` comments outside single- and double-quoted string literals.
+fn strip_python_line_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'#' => return &line[..i],
+            b'"' | b'\'' => i = skip_python_quoted_string(bytes, i),
+            _ => i += 1,
+        }
+    }
+    line
+}
+
+/// Measure leading indentation on a Python line (tabs count as 4 spaces).
+fn python_line_indent(line: &str) -> usize {
+    let mut indent = 0;
+    for b in line.bytes() {
+        match b {
+            b' ' => indent += 1,
+            b'\t' => indent += 4,
+            _ => break,
+        }
+    }
+    indent
+}
+
+/// Update open bracket depth and trailing-backslash continuation state across one line outside
+/// docstrings.
+fn update_python_continuation_state(line: &str, paren_depth: &mut usize, continued: &mut bool) {
+    let code = strip_python_line_comment(line);
+    let bytes = code.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' | b'\'' => i = skip_python_quoted_string(bytes, i),
+            b'(' | b'[' | b'{' => {
+                *paren_depth += 1;
+                i += 1;
+            }
+            b')' | b']' | b'}' => {
+                *paren_depth = paren_depth.saturating_sub(1);
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    *continued = code.trim_end().ends_with('\\');
+}
+
+/// Collect a Python RHS expression starting at `first_rhs`, joining continuation lines while
+/// brackets are open or a line ends with `\`.
+fn collect_python_rhs_expr(lines: &[&str], start_idx: usize, first_rhs: &str) -> (String, usize) {
+    let mut buf = String::new();
+    let mut depth: usize = 0;
+    let mut idx = start_idx;
+
+    loop {
+        let segment = if idx == start_idx {
+            first_rhs
+        } else {
+            match lines.get(idx) {
+                Some(line) => *line,
+                None => break,
+            }
+        };
+        let code = strip_python_line_comment(segment);
+        let mut continued = false;
+        update_python_continuation_state(code, &mut depth, &mut continued);
+
+        let trimmed = code.trim();
+        let piece = if continued {
+            trimmed.strip_suffix('\\').unwrap_or(trimmed).trim_end()
+        } else {
+            trimmed
+        };
+        if !piece.is_empty() {
+            if !buf.is_empty() {
+                buf.push(' ');
+            }
+            buf.push_str(piece);
+        }
+
+        if depth == 0 && !continued {
+            break;
+        }
+        idx += 1;
+    }
+
+    (buf, idx)
+}
+
+/// Split `expr` on a top-level single-byte delimiter (outside quotes and nested brackets).
+fn split_python_top_level(expr: &str, delim: u8) -> Vec<&str> {
+    let bytes = expr.as_bytes();
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut depth: usize = 0;
+    let mut i = 0;
+
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' | b'\'' => i = skip_python_quoted_string(bytes, i),
+            b'(' | b'[' | b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' | b']' | b'}' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            b if b == delim && depth == 0 => {
+                parts.push(&expr[start..i]);
+                start = i + 1;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    parts.push(&expr[start..]);
+    parts
+}
+
+/// Find the byte index of the first top-level `:` (outside quotes and nested brackets).
+fn find_top_level_colon(expr: &str) -> Option<usize> {
+    let bytes = expr.as_bytes();
+    let mut depth: usize = 0;
+    let mut i = 0;
+
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' | b'\'' => i = skip_python_quoted_string(bytes, i),
+            b'(' | b'[' | b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' | b']' | b'}' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            b':' if depth == 0 => return Some(i),
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// Parse a standalone Python literal (`True`, `False`, `None`, quoted string, or integer).
+fn parse_python_option_literal(raw: &str) -> Option<ConanOptionValue> {
+    let trimmed = raw.trim();
+    match trimmed {
+        "True" => return Some(ConanOptionValue::Bool(true)),
+        "False" => return Some(ConanOptionValue::Bool(false)),
+        "None" => return Some(ConanOptionValue::None),
+        _ => {}
+    }
+
+    if let Ok(n) = trimmed.parse::<i64>() {
+        return Some(ConanOptionValue::Int(n));
+    }
+
+    // Parse one or more adjacent quoted string literals (Python implicit string concatenation).
+    let bytes = trimmed.as_bytes();
+    let mut out = String::new();
+    let mut i = 0;
+    let mut saw_string = false;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let mut q = i;
+        while q < bytes.len() && bytes[q].is_ascii_alphabetic() {
+            q += 1;
+        }
+        if q < bytes.len() && (bytes[q] == b'"' || bytes[q] == b'\'') {
+            let prefix_start = python_string_prefix_start(trimmed, q);
+            if prefix_start != i {
+                return None;
+            }
+            let (lit, next_i) = parse_python_quoted_literal(trimmed, prefix_start, q)?;
+            out.push_str(&lit);
+            saw_string = true;
+            i = next_i;
+        } else {
+            return None;
+        }
+    }
+
+    if saw_string {
+        Some(ConanOptionValue::Str(out))
+    } else {
+        None
+    }
+}
+
+/// Parse a Conan 1 `"key=value"` option string into `(key, value)`.
+fn parse_conan_kv_option(entry: &str) -> Option<(String, ConanOptionValue)> {
+    let (k, v) = entry.split_once('=')?;
+    let key = k.trim();
+    if key.is_empty() {
+        return None;
+    }
+    let val_str = v.trim();
+    let value = match val_str {
+        "True" => ConanOptionValue::Bool(true),
+        "False" => ConanOptionValue::Bool(false),
+        "None" => ConanOptionValue::None,
+        _ => val_str
+            .parse::<i64>()
+            .map(ConanOptionValue::Int)
+            .unwrap_or_else(|_| ConanOptionValue::Str(val_str.to_string())),
+    };
+    Some((key.to_string(), value))
+}
+
+/// Parse `default_options` from a Conan `conanfile.py` recipe read as plain text.
+///
+/// Handles standard dict literals (`default_options = {"with_x": False, ...}`), legacy
+/// `"key=value"` tuples/lists/strings, and follow-up subscript overrides such as
+/// `default_options["fPIC"] = True`. Dynamic entries (such as dict comprehensions) are ignored so
+/// unknown options remain conservatively included.
+fn parse_conan_default_options(recipe: &str) -> HashMap<String, ConanOptionValue> {
+    let lines: Vec<&str> = recipe.lines().collect();
+    let mut defaults: HashMap<String, ConanOptionValue> = HashMap::new();
+    let mut in_triple: Option<&'static [u8]> = None;
+    let mut i = 0;
+
+    while i < lines.len() {
+        let raw_line = lines[i];
+        let line = if in_triple.is_some() {
+            match advance_triple_quote(raw_line, &mut in_triple) {
+                Some(rest) => rest,
+                None => {
+                    i += 1;
+                    continue;
+                }
+            }
+        } else {
+            raw_line
+        };
+
+        if let Some(rhs) = strip_python_assignment(line, "default_options") {
+            let (expr, end_idx) = collect_python_rhs_expr(&lines, i, rhs);
+            let trimmed = expr.trim();
+            if let Some(inner) = trimmed.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+                for entry in split_python_top_level(inner, b',') {
+                    let entry = entry.trim();
+                    if entry.is_empty() {
+                        continue;
+                    }
+                    if let Some(colon) = find_top_level_colon(entry) {
+                        let key_part = &entry[..colon];
+                        let val_part = &entry[colon + 1..];
+                        if let (Some(ConanOptionValue::Str(key)), Some(val)) = (
+                            parse_python_option_literal(key_part),
+                            parse_python_option_literal(val_part),
+                        ) {
+                            defaults.insert(key, val);
+                        }
+                    }
+                }
+            } else {
+                let (items, _) = collect_python_rhs_strings(&lines, i, rhs);
+                for item in items {
+                    if let Some((key, val)) = parse_conan_kv_option(&item) {
+                        defaults.insert(key, val);
+                    }
+                }
+            }
+            i = end_idx + 1;
+            continue;
+        }
+
+        // Also support `default_options["key"] = literal` overrides.
+        let code = strip_python_line_comment(line).trim();
+        if let Some(rest) = code.strip_prefix("default_options[") {
+            if let Some((key_part, after_bracket)) = rest.split_once(']') {
+                if let Some(rhs) = after_bracket
+                    .trim_start()
+                    .strip_prefix('=')
+                    .filter(|r| !r.starts_with('='))
+                {
+                    if let (Some(ConanOptionValue::Str(key)), Some(val)) = (
+                        parse_python_option_literal(key_part),
+                        parse_python_option_literal(rhs),
+                    ) {
+                        defaults.insert(key, val);
+                    }
+                }
+            }
+        }
+
+        update_triple_quote_state(line, &mut in_triple);
+        i += 1;
+    }
+
+    defaults
+}
+
+/// Strip matching outer parentheses `( ... )` when the opening `(` closes at the very end.
+fn strip_outer_parens(mut expr: &str) -> &str {
+    loop {
+        let trimmed = expr.trim();
+        if !(trimmed.starts_with('(') && trimmed.ends_with(')')) {
+            return trimmed;
+        }
+        let bytes = trimmed.as_bytes();
+        let mut depth: usize = 0;
+        let mut i = 0;
+        let mut closes_at_end = false;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'"' | b'\'' => i = skip_python_quoted_string(bytes, i),
+                b'(' | b'[' | b'{' => {
+                    depth += 1;
+                    i += 1;
+                }
+                b')' | b']' | b'}' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        closes_at_end = i + 1 == bytes.len();
+                        break;
+                    }
+                    i += 1;
+                }
+                _ => i += 1,
+            }
+        }
+        if closes_at_end {
+            expr = &trimmed[1..trimmed.len() - 1];
+        } else {
+            return trimmed;
+        }
+    }
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn is_simple_ident(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    !bytes.is_empty()
+        && (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
+        && bytes.iter().all(|b| is_ident_byte(*b))
+}
+
+/// Split `expr` on a top-level Python keyword (`"or"` or `"and"`) outside strings and brackets.
+fn split_top_level_keyword<'a>(expr: &'a str, keyword: &str) -> Vec<&'a str> {
+    let bytes = expr.as_bytes();
+    let kw = keyword.as_bytes();
+    let mut parts = Vec::new();
+    let mut start = 0;
+    let mut depth: usize = 0;
+    let mut i = 0;
+
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' | b'\'' => i = skip_python_quoted_string(bytes, i),
+            b'(' | b'[' | b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' | b']' | b'}' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            _ if depth == 0 && bytes[i..].starts_with(kw) => {
+                let prev_ok = i == 0 || !is_ident_byte(bytes[i - 1]);
+                let after = i + kw.len();
+                let next_ok = bytes.get(after).is_none_or(|b| !is_ident_byte(*b));
+                if prev_ok && next_ok {
+                    parts.push(&expr[start..i]);
+                    start = after;
+                    i = after;
+                } else {
+                    i += 1;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    parts.push(&expr[start..]);
+    parts
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PyCompOp {
+    Eq,
+    Ne,
+    In,
+    NotIn,
+    Is,
+    IsNot,
+    Unsupported,
+}
+
+/// Find a single top-level Python comparison operator in `expr`, returning `(lhs, op, rhs)`.
+///
+/// Chained comparisons (e.g. `a == b == c`) return `Unsupported` so the caller stays conservative.
+fn split_top_level_comparison(expr: &str) -> Option<(&str, PyCompOp, &str)> {
+    let bytes = expr.as_bytes();
+    let mut depth: usize = 0;
+    let mut i = 0;
+    let mut found: Option<(usize, usize, PyCompOp)> = None;
+
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' | b'\'' => {
+                i = skip_python_quoted_string(bytes, i);
+                continue;
+            }
+            b'(' | b'[' | b'{' => {
+                depth += 1;
+                i += 1;
+                continue;
+            }
+            b')' | b']' | b'}' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+                continue;
+            }
+            _ if depth > 0 => {
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+
+        let matched = if bytes[i..].starts_with(b"==") {
+            Some((i, i + 2, PyCompOp::Eq))
+        } else if bytes[i..].starts_with(b"!=") {
+            Some((i, i + 2, PyCompOp::Ne))
+        } else if bytes[i..].starts_with(b"<=") || bytes[i..].starts_with(b">=") {
+            Some((i, i + 2, PyCompOp::Unsupported))
+        } else if bytes[i] == b'<' || bytes[i] == b'>' {
+            Some((i, i + 1, PyCompOp::Unsupported))
+        } else if i == 0 || !is_ident_byte(bytes[i - 1]) {
+            if bytes[i..].starts_with(b"is")
+                && bytes.get(i + 2).is_some_and(|b| b.is_ascii_whitespace())
+            {
+                let mut j = i + 2;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if bytes[j..].starts_with(b"not")
+                    && bytes.get(j + 3).is_none_or(|b| !is_ident_byte(*b))
+                {
+                    Some((i, j + 3, PyCompOp::IsNot))
+                } else {
+                    Some((i, i + 2, PyCompOp::Is))
+                }
+            } else if bytes[i..].starts_with(b"not")
+                && bytes.get(i + 3).is_some_and(|b| b.is_ascii_whitespace())
+            {
+                let mut j = i + 3;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if bytes[j..].starts_with(b"in")
+                    && bytes.get(j + 2).is_none_or(|b| !is_ident_byte(*b))
+                {
+                    Some((i, j + 2, PyCompOp::NotIn))
+                } else {
+                    None
+                }
+            } else if bytes[i..].starts_with(b"in")
+                && bytes.get(i + 2).is_none_or(|b| !is_ident_byte(*b))
+            {
+                Some((i, i + 2, PyCompOp::In))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some((op_start, op_end, op)) = matched {
+            if found.is_some() {
+                return Some(("", PyCompOp::Unsupported, ""));
+            }
+            found = Some((op_start, op_end, op));
+            i = op_end;
+        } else {
+            i += 1;
+        }
+    }
+
+    found.map(|(start, end, op)| (&expr[..start], op, &expr[end..]))
+}
+
+/// Evaluate a single option expression or literal against `default_options`.
+///
+/// Recognizes `self.options.<name>`, `self.options.get_safe("<name>")`, `self.options["<name>"]`,
+/// `bool(...)`, `str(...)`, and static Python literals. Returns `None` for any unknown option or
+/// non-option expression (such as `self.settings.os`).
+fn eval_conan_value(
+    raw: &str,
+    defaults: &HashMap<String, ConanOptionValue>,
+) -> Option<ConanOptionValue> {
+    let expr = strip_outer_parens(raw);
+
+    if let Some(lit) = parse_python_option_literal(expr) {
+        return Some(lit);
+    }
+
+    if let Some(inner) = expr.strip_prefix("bool(").and_then(|s| s.strip_suffix(')')) {
+        return eval_conan_value(inner, defaults).map(|v| ConanOptionValue::Bool(v.is_truthy()));
+    }
+
+    if let Some(inner) = expr.strip_prefix("str(").and_then(|s| s.strip_suffix(')')) {
+        return eval_conan_value(inner, defaults).map(|v| match v {
+            ConanOptionValue::Str(s) => ConanOptionValue::Str(s),
+            ConanOptionValue::Bool(true) => ConanOptionValue::Str("True".to_string()),
+            ConanOptionValue::Bool(false) => ConanOptionValue::Str("False".to_string()),
+            ConanOptionValue::Int(n) => ConanOptionValue::Str(n.to_string()),
+            ConanOptionValue::None => ConanOptionValue::Str("None".to_string()),
+        });
+    }
+
+    if let Some(rest) = expr.strip_prefix("self.options.") {
+        if is_simple_ident(rest) {
+            return defaults.get(rest).cloned();
+        }
+        if let Some(args_str) = rest
+            .strip_prefix("get_safe(")
+            .and_then(|s| s.strip_suffix(')'))
+        {
+            let args = split_python_top_level(args_str, b',');
+            let first = args.first()?.trim();
+            if let Some(ConanOptionValue::Str(key)) = parse_python_option_literal(first) {
+                return defaults.get(&key).cloned();
+            }
+            return None;
+        }
+        return None;
+    }
+
+    if let Some(key_part) = expr
+        .strip_prefix("self.options[")
+        .and_then(|s| s.strip_suffix(']'))
+    {
+        if let Some(ConanOptionValue::Str(key)) = parse_python_option_literal(key_part) {
+            return defaults.get(&key).cloned();
+        }
+    }
+
+    None
+}
+
+/// Parse a static container literal (`(...)`, `[...]`, `{...}`) into its element values for `in`
+/// / `not in` checks.
+fn parse_python_literal_collection(raw: &str) -> Option<Vec<ConanOptionValue>> {
+    let trimmed = raw.trim();
+    let inner = trimmed
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+        .or_else(|| trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')))
+        .or_else(|| trimmed.strip_prefix('{').and_then(|s| s.strip_suffix('}')))?;
+
+    let mut out = Vec::new();
+    for part in split_python_top_level(inner, b',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        out.push(parse_python_option_literal(part)?);
+    }
+    Some(out)
+}
+
+/// Evaluate a Python `if`/`elif` condition against `default_options` using Kleene 3-valued logic.
+///
+/// Returns `Some(true)` when definitely true under `default_options`, `Some(false)` when
+/// definitely false, and `None` when the outcome depends on unknown values (such as
+/// `self.settings.os` or options absent from `default_options`).
+fn eval_conan_condition(raw: &str, defaults: &HashMap<String, ConanOptionValue>) -> Option<bool> {
+    let expr = strip_outer_parens(raw);
+    if expr.is_empty() {
+        return None;
+    }
+
+    let or_parts = split_top_level_keyword(expr, "or");
+    if or_parts.len() > 1 {
+        let mut all_false = true;
+        for part in or_parts {
+            match eval_conan_condition(part, defaults) {
+                Some(true) => return Some(true),
+                Some(false) => {}
+                None => all_false = false,
+            }
+        }
+        return if all_false { Some(false) } else { None };
+    }
+
+    let and_parts = split_top_level_keyword(expr, "and");
+    if and_parts.len() > 1 {
+        let mut all_true = true;
+        for part in and_parts {
+            match eval_conan_condition(part, defaults) {
+                Some(false) => return Some(false),
+                Some(true) => {}
+                None => all_true = false,
+            }
+        }
+        return if all_true { Some(true) } else { None };
+    }
+
+    if let Some(rest) = expr.strip_prefix("not") {
+        if rest
+            .as_bytes()
+            .first()
+            .is_some_and(|b| b.is_ascii_whitespace() || *b == b'(')
+        {
+            return eval_conan_condition(rest, defaults).map(|b| !b);
+        }
+    }
+
+    if let Some((lhs, op, rhs)) = split_top_level_comparison(expr) {
+        return match op {
+            PyCompOp::Eq => {
+                let l = eval_conan_value(lhs, defaults)?;
+                let r = eval_conan_value(rhs, defaults)?;
+                Some(l == r)
+            }
+            PyCompOp::Ne => {
+                let l = eval_conan_value(lhs, defaults)?;
+                let r = eval_conan_value(rhs, defaults)?;
+                Some(l != r)
+            }
+            PyCompOp::Is => {
+                let l = eval_conan_value(lhs, defaults)?;
+                let r = eval_conan_value(rhs, defaults)?;
+                Some(l == r)
+            }
+            PyCompOp::IsNot => {
+                let l = eval_conan_value(lhs, defaults)?;
+                let r = eval_conan_value(rhs, defaults)?;
+                Some(l != r)
+            }
+            PyCompOp::In => {
+                let l = eval_conan_value(lhs, defaults)?;
+                let items = parse_python_literal_collection(rhs)?;
+                Some(items.contains(&l))
+            }
+            PyCompOp::NotIn => {
+                let l = eval_conan_value(lhs, defaults)?;
+                let items = parse_python_literal_collection(rhs)?;
+                Some(!items.contains(&l))
+            }
+            PyCompOp::Unsupported => None,
+        };
+    }
+
+    eval_conan_value(expr, defaults).map(|v| v.is_truthy())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BranchKind {
+    If,
+    Elif,
+    Else,
+}
+
+/// Detect whether `trimmed_code` begins a Python `if`, `elif`, or `else` header, returning its
+/// kind and the text immediately following the keyword.
+fn strip_python_branch_keyword(trimmed_code: &str) -> Option<(BranchKind, &str)> {
+    if let Some(rest) = trimmed_code.strip_prefix("if") {
+        if rest
+            .as_bytes()
+            .first()
+            .is_some_and(|b| b.is_ascii_whitespace() || *b == b'(')
+        {
+            return Some((BranchKind::If, rest));
+        }
+    }
+    if let Some(rest) = trimmed_code.strip_prefix("elif") {
+        if rest
+            .as_bytes()
+            .first()
+            .is_some_and(|b| b.is_ascii_whitespace() || *b == b'(')
+        {
+            return Some((BranchKind::Elif, rest));
+        }
+    }
+    if let Some(rest) = trimmed_code.strip_prefix("else") {
+        if rest
+            .as_bytes()
+            .first()
+            .is_some_and(|b| b.is_ascii_whitespace() || *b == b':')
+        {
+            return Some((BranchKind::Else, rest));
+        }
+    }
+    None
+}
+
+/// Collect a Python `if`/`elif`/`else` header starting at `lines[start_idx]` up to its terminating
+/// top-level `:`, returning `(condition_text, inline_suffix, end_line_idx, inline_col_offset)`.
+fn collect_python_branch_header<'a>(
+    lines: &[&'a str],
+    start_idx: usize,
+    after_keyword: &'a str,
+) -> Option<(String, &'a str, usize, usize)> {
+    let mut cond = String::new();
+    let mut depth: usize = 0;
+    let mut idx = start_idx;
+
+    loop {
+        let segment = if idx == start_idx {
+            after_keyword
+        } else {
+            lines.get(idx).copied()?
+        };
+        let code = strip_python_line_comment(segment);
+        let bytes = code.as_bytes();
+        let mut pos = 0;
+        while pos < bytes.len() {
+            match bytes[pos] {
+                b'"' | b'\'' => pos = skip_python_quoted_string(bytes, pos),
+                b'(' | b'[' | b'{' => {
+                    depth += 1;
+                    pos += 1;
+                }
+                b')' | b']' | b'}' => {
+                    depth = depth.saturating_sub(1);
+                    pos += 1;
+                }
+                b':' if depth == 0 => {
+                    let before = code[..pos].trim();
+                    if !before.is_empty() {
+                        if !cond.is_empty() {
+                            cond.push(' ');
+                        }
+                        cond.push_str(before);
+                    }
+                    let raw_line = lines[idx];
+                    let seg_offset = raw_line.len() - segment.len();
+                    let inline_offset = seg_offset + pos + 1;
+                    let inline_suffix = &code[pos + 1..];
+                    return Some((cond, inline_suffix, idx, inline_offset));
+                }
+                _ => pos += 1,
+            }
+        }
+
+        let trimmed = code.trim();
+        let continued = trimmed.ends_with('\\');
+        let piece = if continued {
+            trimmed.strip_suffix('\\').unwrap_or(trimmed).trim_end()
+        } else {
+            trimmed
+        };
+        if !piece.is_empty() {
+            if !cond.is_empty() {
+                cond.push(' ');
+            }
+            cond.push_str(piece);
+        }
+
+        if depth == 0 && !continued {
+            return None;
+        }
+        idx += 1;
+    }
+}
+
+struct ConanIfFrame {
+    indent: usize,
+    prior_definitely_true: bool,
+    skip_current: bool,
+}
+
+/// Scan `segment` (outside strings and comments) for `self.requires(...)` calls, invoking
+/// `push_ref` for each statically-resolvable reference.
+fn scan_line_for_self_requires(
+    lines: &[&str],
+    line_idx: usize,
+    segment: &str,
+    segment_offset: usize,
+    in_triple: &mut Option<&'static [u8]>,
+    push_ref: &mut impl FnMut(&str),
+) {
+    let bytes = segment.as_bytes();
+    let mut pos = 0;
+    while pos < bytes.len() {
+        if let Some(active) = *in_triple {
+            if bytes[pos] == b'\\' {
+                pos += 2;
+                continue;
+            }
+            if bytes[pos..].starts_with(active) {
+                *in_triple = None;
+                pos += active.len();
+            } else {
+                pos += 1;
+            }
+            continue;
+        }
+
+        match bytes[pos] {
+            b'#' => break,
+            b'"' if bytes[pos..].starts_with(b"\"\"\"") => {
+                *in_triple = Some(b"\"\"\"");
+                pos += 3;
+            }
+            b'\'' if bytes[pos..].starts_with(b"'''") => {
+                *in_triple = Some(b"'''");
+                pos += 3;
+            }
+            b'"' | b'\'' => pos = skip_python_quoted_string(bytes, pos),
+            b's' if bytes[pos..].starts_with(b"self.requires") => {
+                let prev_ok =
+                    pos == 0 || !(bytes[pos - 1].is_ascii_alphanumeric() || bytes[pos - 1] == b'_');
+                let after = pos + "self.requires".len();
+                let next_ok = bytes
+                    .get(after)
+                    .is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_');
+                if prev_ok && next_ok {
+                    let mut k = after;
+                    while k < bytes.len() && matches!(bytes[k], b' ' | b'\t') {
+                        k += 1;
+                    }
+                    if bytes.get(k) == Some(&b'(') {
+                        if let Some(arg) =
+                            extract_first_call_string_arg(lines, line_idx, segment_offset + k + 1)
+                        {
+                            push_ref(&arg);
+                        }
+                        pos = k + 1;
+                        continue;
+                    }
+                }
+                pos += 1;
+            }
+            _ => pos += 1,
+        }
+    }
+}
+
 /// Extract runtime dependencies declared in a Conan `conanfile.py` recipe read as plain text.
 ///
 /// Reads both class-level `requires = ...` attributes and `self.requires(...)` calls while
-/// ignoring comments, docstrings, `tool_requires` / `build_requires` / `test_requires`,
-/// component `cpp_info...requires`, and dynamic expressions such as f-strings.
+/// skipping branches that are provably false under the recipe's `default_options`, and ignoring
+/// comments, docstrings, `tool_requires` / `build_requires` / `test_requires`, component
+/// `cpp_info...requires`, and dynamic expressions such as f-strings.
 fn parse_conan_recipe_requires(recipe: &str) -> Vec<(String, String)> {
+    let defaults = parse_conan_default_options(recipe);
     let lines: Vec<&str> = recipe.lines().collect();
     let mut deps: Vec<(String, String)> = Vec::new();
     let mut seen: HashSet<(String, String)> = HashSet::new();
     let mut in_triple: Option<&'static [u8]> = None;
+    let mut if_stack: Vec<ConanIfFrame> = Vec::new();
+    let mut paren_depth: usize = 0;
+    let mut prev_continued = false;
     let mut i = 0;
 
     let mut push_ref = |raw: &str| {
@@ -1276,7 +2143,8 @@ fn parse_conan_recipe_requires(recipe: &str) -> Vec<(String, String)> {
 
     while i < lines.len() {
         let raw_line = lines[i];
-        let (line, line_offset) = if in_triple.is_some() {
+        let was_in_triple = in_triple.is_some();
+        let (line, line_offset) = if was_in_triple {
             match advance_triple_quote(raw_line, &mut in_triple) {
                 Some(rest) => (rest, raw_line.len() - rest.len()),
                 None => {
@@ -1288,72 +2156,142 @@ fn parse_conan_recipe_requires(recipe: &str) -> Vec<(String, String)> {
             (raw_line, 0)
         };
 
-        if let Some(rhs) = strip_python_assignment(line, "requires") {
-            let (items, end_idx) = collect_python_rhs_strings(&lines, i, rhs);
-            for item in items {
-                push_ref(&item);
-            }
-            i = end_idx + 1;
-            continue;
-        }
+        let at_statement_start = !was_in_triple && paren_depth == 0 && !prev_continued;
+        let code_no_comment = strip_python_line_comment(line);
+        let trimmed_code = code_no_comment.trim();
 
-        // Scan outside strings and comments for `self.requires(...)` calls.
-        let bytes = line.as_bytes();
-        let mut pos = 0;
-        while pos < bytes.len() {
-            if let Some(active) = in_triple {
-                if bytes[pos] == b'\\' {
-                    pos += 2;
-                    continue;
-                }
-                if bytes[pos..].starts_with(active) {
-                    in_triple = None;
-                    pos += active.len();
-                } else {
-                    pos += 1;
-                }
-                continue;
-            }
-
-            match bytes[pos] {
-                b'#' => break,
-                b'"' if bytes[pos..].starts_with(b"\"\"\"") => {
-                    in_triple = Some(b"\"\"\"");
-                    pos += 3;
-                }
-                b'\'' if bytes[pos..].starts_with(b"'''") => {
-                    in_triple = Some(b"'''");
-                    pos += 3;
-                }
-                b'"' | b'\'' => pos = skip_python_quoted_string(bytes, pos),
-                b's' if bytes[pos..].starts_with(b"self.requires") => {
-                    let prev_ok = pos == 0
-                        || !(bytes[pos - 1].is_ascii_alphanumeric() || bytes[pos - 1] == b'_');
-                    let after = pos + "self.requires".len();
-                    let next_ok = bytes
-                        .get(after)
-                        .is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_');
-                    if prev_ok && next_ok {
-                        let mut k = after;
-                        while k < bytes.len() && matches!(bytes[k], b' ' | b'\t') {
-                            k += 1;
+        if at_statement_start && !trimmed_code.is_empty() {
+            let indent = python_line_indent(raw_line);
+            if let Some((kind, after_kw)) = strip_python_branch_keyword(trimmed_code) {
+                if let Some((cond, inline_suffix, end_idx, inline_offset)) =
+                    collect_python_branch_header(&lines, i, after_kw)
+                {
+                    let eval = || {
+                        if defaults.is_empty() {
+                            None
+                        } else {
+                            eval_conan_condition(&cond, &defaults)
                         }
-                        if bytes.get(k) == Some(&b'(') {
-                            if let Some(arg) =
-                                extract_first_call_string_arg(&lines, i, line_offset + k + 1)
-                            {
-                                push_ref(&arg);
+                    };
+                    match kind {
+                        BranchKind::If => {
+                            while if_stack.last().is_some_and(|f| f.indent >= indent) {
+                                if_stack.pop();
                             }
-                            pos = k + 1;
-                            continue;
+                            let outcome = eval();
+                            if_stack.push(ConanIfFrame {
+                                indent,
+                                prior_definitely_true: outcome == Some(true),
+                                skip_current: outcome == Some(false),
+                            });
+                        }
+                        BranchKind::Elif => {
+                            while if_stack.last().is_some_and(|f| f.indent > indent) {
+                                if_stack.pop();
+                            }
+                            if let Some(frame) = if_stack.last_mut().filter(|f| f.indent == indent)
+                            {
+                                if frame.prior_definitely_true {
+                                    frame.skip_current = true;
+                                } else {
+                                    let outcome = eval();
+                                    frame.skip_current = outcome == Some(false);
+                                    if outcome == Some(true) {
+                                        frame.prior_definitely_true = true;
+                                    }
+                                }
+                            } else {
+                                let outcome = eval();
+                                if_stack.push(ConanIfFrame {
+                                    indent,
+                                    prior_definitely_true: outcome == Some(true),
+                                    skip_current: outcome == Some(false),
+                                });
+                            }
+                        }
+                        BranchKind::Else => {
+                            while if_stack.last().is_some_and(|f| f.indent > indent) {
+                                if_stack.pop();
+                            }
+                            if let Some(frame) = if_stack.last_mut().filter(|f| f.indent == indent)
+                            {
+                                frame.skip_current = frame.prior_definitely_true;
+                            }
                         }
                     }
-                    pos += 1;
+
+                    if !inline_suffix.trim().is_empty() {
+                        let skipping = if_stack.iter().any(|f| f.skip_current);
+                        if !skipping {
+                            scan_line_for_self_requires(
+                                &lines,
+                                end_idx,
+                                inline_suffix,
+                                inline_offset,
+                                &mut in_triple,
+                                &mut push_ref,
+                            );
+                        } else {
+                            update_triple_quote_state(inline_suffix, &mut in_triple);
+                        }
+                        update_python_continuation_state(
+                            inline_suffix,
+                            &mut paren_depth,
+                            &mut prev_continued,
+                        );
+                        // An inline suite ends on this line; do not skip later statements, while
+                        // preserving `prior_definitely_true` for a following `elif`/`else`.
+                        if let Some(frame) = if_stack.last_mut().filter(|f| f.indent == indent) {
+                            frame.skip_current = false;
+                        }
+                    } else {
+                        paren_depth = 0;
+                        prev_continued = false;
+                    }
+
+                    i = end_idx + 1;
+                    continue;
                 }
-                _ => pos += 1,
+            }
+
+            while if_stack.last().is_some_and(|f| f.indent >= indent) {
+                if_stack.pop();
             }
         }
 
+        let skipping = if_stack.iter().any(|f| f.skip_current);
+
+        if at_statement_start {
+            if let Some(rhs) = strip_python_assignment(line, "requires") {
+                let (items, end_idx) = collect_python_rhs_strings(&lines, i, rhs);
+                if !skipping {
+                    for item in items {
+                        push_ref(&item);
+                    }
+                }
+                paren_depth = 0;
+                prev_continued = false;
+                i = end_idx + 1;
+                continue;
+            }
+        }
+
+        if skipping {
+            update_triple_quote_state(line, &mut in_triple);
+        } else {
+            scan_line_for_self_requires(
+                &lines,
+                i,
+                line,
+                line_offset,
+                &mut in_triple,
+                &mut push_ref,
+            );
+        }
+
+        if in_triple.is_none() {
+            update_python_continuation_state(line, &mut paren_depth, &mut prev_continued);
+        }
         i += 1;
     }
 
@@ -1715,6 +2653,115 @@ class SampleConan(ConanFile):
                 ("openssl".to_string(), "1.1.1k".to_string()),
                 ("termcap".to_string(), "1.3.1".to_string()),
                 ("ncurses".to_string(), "6.4".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_parse_conan_recipe_requires_respects_default_options() {
+        // Real-world libcurl-style options: `with_ssl="openssl"` and `with_zlib=True` on,
+        // `wolfssl`, `libidn2`, `libpsl`, `brotli` off by default.
+        let libcurl_like = r#"
+class LibcurlConan(ConanFile):
+    name = "libcurl"
+    license = "curl"
+    default_options = {
+        "shared": False,
+        "fPIC": True,
+        "with_ssl": "openssl",
+        "with_zlib": True,
+        "with_brotli": False,
+        "with_libpsl": False,
+        "with_libidn": False,
+    }
+
+    def requirements(self):
+        if self.options.with_ssl == "openssl":
+            self.requires("openssl/3.2.1")
+        elif self.options.with_ssl == "wolfssl":
+            self.requires("wolfssl/5.6.6")
+        else:
+            self.requires("fallback-ssl/1.0.0")
+        if self.options.with_zlib:
+            self.requires("zlib/1.3.1")
+        if self.options.with_brotli:
+            self.requires("brotli/1.1.0")
+        if self.options.get_safe("with_libpsl"):
+            self.requires("libpsl/0.21.1")
+        if self.options.with_libidn:
+            self.requires("libidn2/2.3.0")
+        if self.settings.os == "Linux":
+            self.requires("linux-helper/1.0.0")
+        if self.options.with_libidn and self.settings.os == "Linux":
+            self.requires("off-and-linux/1.0.0")
+        if self.options.with_zlib and self.settings.os == "Linux":
+            self.requires("on-and-linux/1.0.0")
+        if not self.options.with_brotli:
+            self.requires("no-brotli-fallback/1.0.0")
+        if self.options.get_safe("unknown_option"):
+            self.requires("unknown-opt-dep/1.0.0")
+"#;
+        assert_eq!(
+            parse_conan_recipe_requires(libcurl_like),
+            vec![
+                ("openssl".to_string(), "3.2.1".to_string()),
+                ("zlib".to_string(), "1.3.1".to_string()),
+                ("linux-helper".to_string(), "1.0.0".to_string()),
+                ("on-and-linux".to_string(), "1.0.0".to_string()),
+                ("no-brotli-fallback".to_string(), "1.0.0".to_string()),
+                ("unknown-opt-dep".to_string(), "1.0.0".to_string()),
+            ]
+        );
+
+        // Readline-style `if` / `elif` on a string option: `termcap` on, `ncurses` off.
+        let readline_like = r#"
+class ReadlineConan(ConanFile):
+    name = "readline"
+    license = "GPL-3.0-only"
+    default_options = {
+        "shared": False,
+        "with_library": "termcap",
+    }
+
+    def requirements(self):
+        if self.options.with_library == "termcap":
+            self.requires("termcap/1.3.1")
+        elif self.options.with_library == "curses":
+            self.requires("ncurses/6.4", transitive_headers=True, transitive_libs=True)
+"#;
+        assert_eq!(
+            parse_conan_recipe_requires(readline_like),
+            vec![("termcap".to_string(), "1.3.1".to_string())]
+        );
+
+        // Nested conditionals, `in`, inline `if`, and unknown outer + false inner.
+        let nested_and_inline = r#"
+class ComplexConan(ConanFile):
+    default_options = {
+        "backend": "vulkan",
+        "with_extra": False,
+        "with_core": True,
+    }
+
+    def requirements(self):
+        if self.settings.os in ["Linux", "FreeBSD"]:
+            if self.options.with_extra:
+                self.requires("skipped-nested/1.0")
+            if self.options.with_core:
+                self.requires("kept-nested/1.0")
+        if self.options.backend in ("opengl", "directx"):
+            self.requires("wrong-backend/1.0")
+        elif self.options.backend in ("vulkan", "metal"):
+            self.requires("vulkan-loader/1.3.268")
+        if self.options.with_extra: self.requires("skipped-inline/1.0")
+        if self.options.with_core: self.requires("kept-inline/1.0")
+"#;
+        assert_eq!(
+            parse_conan_recipe_requires(nested_and_inline),
+            vec![
+                ("kept-nested".to_string(), "1.0".to_string()),
+                ("vulkan-loader".to_string(), "1.3.268".to_string()),
+                ("kept-inline".to_string(), "1.0".to_string()),
             ]
         );
     }

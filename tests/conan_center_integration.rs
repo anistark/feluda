@@ -5,8 +5,10 @@
 //! 1. Single restrictive license (`readline/8.1.2` -> `GPL-3.0-only`) causing `--fail-on-restrictive`
 //!    to exit with status 1.
 //! 2. Multi-license tuple (`cairo/1.18.0` -> `LGPL-2.1-only AND MPL-1.1`) reporting every license.
-//! 3. Transitive dependencies declared via `self.requires(...)` (`termcap/1.3.1`, `ncurses/6.4`,
-//!    plus non-numeric Conan version `xorg/system`) appearing in the report with their licenses.
+//! 3. Transitive dependencies declared via `self.requires(...)`, respecting `default_options`:
+//!    enabled-by-default (`termcap/1.3.1`, `zlib/1.3.1`) and settings-gated (`xorg/system`) deps
+//!    are reported, while off-by-default options (`ncurses/6.4`, `wolfssl/5.6.6`, `libpsl/0.21.1`)
+//!    are skipped.
 //! 4. A missing package/version returning `Unknown license (conan: ...)`.
 //! 5. Trailing-slash `FELUDA_CONAN_ENDPOINT` normalization (no `//` in paths) and in-process
 //!    recipe caching (no duplicate fetches between transitive walk and license lookup).
@@ -26,10 +28,16 @@ const READLINE_RECIPE: &str = r#"from conan import ConanFile
 class ReadlineConan(ConanFile):
     name = "readline"
     license = "GPL-3.0-only"
+    default_options = {
+        "shared": False,
+        "with_library": "termcap",
+    }
 
     def requirements(self):
-        self.requires("termcap/1.3.1")
-        self.requires("ncurses/6.4", transitive_headers=True, transitive_libs=True)
+        if self.options.with_library == "termcap":
+            self.requires("termcap/1.3.1")
+        elif self.options.with_library == "curses":
+            self.requires("ncurses/6.4", transitive_headers=True, transitive_libs=True)
 "#;
 
 const TERMCAP_RECIPE: &str = r#"from conan import ConanFile
@@ -38,17 +46,29 @@ const TERMCAP_RECIPE: &str = r#"from conan import ConanFile
 class TermcapConan(ConanFile):
     name = "termcap"
     license = "GPL-2.0-or-later"
-"#;
-
-const NCURSES_RECIPE: &str = r#"from conan import ConanFile
-
-
-class NcursesConan(ConanFile):
-    name = "ncurses"
-    license = "X11"
+    default_options = {
+        "with_zlib": True,
+        "with_wolfssl": False,
+        "with_libpsl": False,
+    }
 
     def requirements(self):
-        self.requires("xorg/system")
+        if self.options.with_zlib:
+            self.requires("zlib/1.3.1")
+        if self.options.with_wolfssl:
+            self.requires("wolfssl/5.6.6")
+        if self.options.get_safe("with_libpsl"):
+            self.requires("libpsl/0.21.1")
+        if self.settings.os == "Linux":
+            self.requires("xorg/system")
+"#;
+
+const ZLIB_RECIPE: &str = r#"from conan import ConanFile
+
+
+class ZlibConan(ConanFile):
+    name = "zlib"
+    license = "Zlib"
 "#;
 
 const XORG_SYSTEM_RECIPE: &str = r#"from conan import ConanFile
@@ -126,13 +146,13 @@ fn serve(mut stream: TcpStream) {
             "/v2/conans/termcap/1.3.1/_/_/revisions/2222222222222222/files/conanfile.py" => {
                 ("200 OK", "text/plain", TERMCAP_RECIPE)
             }
-            "/v2/conans/ncurses/6.4/_/_/latest" => (
+            "/v2/conans/zlib/1.3.1/_/_/latest" => (
                 "200 OK",
                 "application/json",
                 r#"{"revision":"3333333333333333"}"#,
             ),
-            "/v2/conans/ncurses/6.4/_/_/revisions/3333333333333333/files/conanfile.py" => {
-                ("200 OK", "text/plain", NCURSES_RECIPE)
+            "/v2/conans/zlib/1.3.1/_/_/revisions/3333333333333333/files/conanfile.py" => {
+                ("200 OK", "text/plain", ZLIB_RECIPE)
             }
             "/v2/conans/xorg/system/_/_/latest" => (
                 "200 OK",
@@ -238,14 +258,25 @@ fn conan_center_v2_resolves_licenses_transitives_and_exits_on_restrictive() {
     assert_eq!(termcap["license"], "GPL-2.0-or-later");
     assert_eq!(termcap["is_restrictive"], true);
 
-    let ncurses = find_entry(&entries, "ncurses");
-    assert_eq!(ncurses["version"], "6.4");
-    assert_eq!(ncurses["license"], "X11");
+    // Enabled-by-default option (`with_zlib: True`) is resolved.
+    let zlib = find_entry(&entries, "zlib");
+    assert_eq!(zlib["version"], "1.3.1");
+    assert_eq!(zlib["license"], "Zlib");
 
-    // Non-numeric Conan version (`xorg/system`) still resolves through Conan Center v2.
+    // Non-numeric Conan version (`xorg/system`) under a non-option condition (`self.settings.os`)
+    // is kept and resolves through Conan Center v2.
     let xorg = find_entry(&entries, "xorg");
     assert_eq!(xorg["version"], "system");
     assert_eq!(xorg["license"], "MIT");
+
+    // Off-by-default options (`with_library == "curses"`, `with_wolfssl: False`,
+    // `get_safe("with_libpsl")`) are skipped.
+    for skipped in ["ncurses", "wolfssl", "libpsl"] {
+        assert!(
+            entries.iter().all(|entry| entry["name"] != skipped),
+            "expected off-by-default dependency {skipped:?} to be skipped: {entries:#?}"
+        );
+    }
 
     // Multi-license recipe reports every declared license.
     let cairo = find_entry(&entries, "cairo");

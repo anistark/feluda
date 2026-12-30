@@ -437,3 +437,26 @@ Trailing slashes are trimmed, since Nexus and Artifactory print their URLs with 
 answer from a stub on localhost instead of Maven Central. One lookup still goes to
 ``https://search.maven.org``: a Gradle dependency whose version is unresolved (``RELEASE`` or empty)
 is resolved to a concrete version there, since only that service answers "the latest".
+
+----
+
+Point the Conan lookups at a mirror
+-----------------------------------
+
+C and C++ dependencies declared in ``conanfile.txt`` or ``conanfile.py`` look up their recipes and
+licenses through Conan Center's v2 API (``https://center2.conan.io``). Point ``endpoint`` at an
+internal Artifactory or Conan v2 mirror in ``.feluda.toml``:
+
+.. code-block:: toml
+
+   [conan]
+   endpoint = "https://conan.internal/artifactory/api/conan/conan-local"
+
+or for a single run:
+
+.. code-block:: bash
+
+   export FELUDA_CONAN_ENDPOINT=https://conan.internal/artifactory/api/conan/conan-local
+
+Trailing slashes are trimmed before joining ``/v2/conans/...``. The integration tests use this
+setting to answer from a stub on localhost instead of Conan Center.
