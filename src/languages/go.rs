@@ -506,9 +506,11 @@ fn parse_go_mod_graph_output(output: &str, max_depth: u32) -> Vec<(String, Strin
             let from = from.trim();
             let to = to.trim();
 
-            // Parse module name and version
-            if let Some((from_name, from_version)) = parse_go_module_version(from) {
-                keep_newest_version(&mut all_deps, from_name, from_version);
+            // Only the module being scanned has no version, and it is not its own dependency
+            if from.contains('@') {
+                if let Some((from_name, from_version)) = parse_go_module_version(from) {
+                    keep_newest_version(&mut all_deps, from_name, from_version);
+                }
             }
 
             if let Some((to_name, to_version)) = parse_go_module_version(to) {
@@ -1188,6 +1190,19 @@ github.com/level2@v1.0.0 github.com/level3@v1.0.0"#;
         assert!(dep_names.contains(&"github.com/level2".to_string()));
         // level3 is at depth 3, should not be included with max_depth 3 (since we check depth >= max_depth)
         assert!(!dep_names.contains(&"github.com/level3".to_string()));
+    }
+
+    #[test]
+    fn test_parse_go_mod_graph_output_leaves_out_the_scanned_module() {
+        let graph_output = "\
+example.org/app github.com/spf13/pflag@v1.0.5
+example.org/app github.com/spf13/cobra@v1.8.0
+github.com/spf13/cobra@v1.8.0 github.com/spf13/pflag@v1.0.5
+";
+
+        let deps = parse_go_mod_graph_output(graph_output, 5);
+        let names: Vec<&str> = deps.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, ["github.com/spf13/cobra", "github.com/spf13/pflag"]);
     }
 
     #[test]
