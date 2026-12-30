@@ -1,0 +1,272 @@
+//! Conan Center v2 recipe resolution must work end-to-end against a local stub server with no
+//! network access (#356).
+//!
+//! Exercises:
+//! 1. Single restrictive license (`readline/8.1.2` -> `GPL-3.0-only`) causing `--fail-on-restrictive`
+//!    to exit with status 1.
+//! 2. Multi-license tuple (`cairo/1.18.0` -> `LGPL-2.1-only AND MPL-1.1`) reporting every license.
+//! 3. Transitive dependencies declared via `self.requires(...)` (`termcap/1.3.1`, `ncurses/6.4`,
+//!    plus non-numeric Conan version `xorg/system`) appearing in the report with their licenses.
+//! 4. A missing package/version returning `Unknown license (conan: ...)`.
+//! 5. Trailing-slash `FELUDA_CONAN_ENDPOINT` normalization (no `//` in paths) and in-process
+//!    recipe caching (no duplicate fetches between transitive walk and license lookup).
+
+use std::fs;
+use std::io::{BufRead, BufReader, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::thread;
+
+use serde_json::Value;
+
+const READLINE_RECIPE: &str = r#"from conan import ConanFile
+
+
+class ReadlineConan(ConanFile):
+    name = "readline"
+    license = "GPL-3.0-only"
+
+    def requirements(self):
+        self.requires("termcap/1.3.1")
+        self.requires("ncurses/6.4", transitive_headers=True, transitive_libs=True)
+"#;
+
+const TERMCAP_RECIPE: &str = r#"from conan import ConanFile
+
+
+class TermcapConan(ConanFile):
+    name = "termcap"
+    license = "GPL-2.0-or-later"
+"#;
+
+const NCURSES_RECIPE: &str = r#"from conan import ConanFile
+
+
+class NcursesConan(ConanFile):
+    name = "ncurses"
+    license = "X11"
+
+    def requirements(self):
+        self.requires("xorg/system")
+"#;
+
+const XORG_SYSTEM_RECIPE: &str = r#"from conan import ConanFile
+
+
+class XorgConan(ConanFile):
+    name = "xorg"
+    license = "MIT"
+"#;
+
+const CAIRO_RECIPE: &str = r#"from conan import ConanFile
+
+
+class CairoConan(ConanFile):
+    name = "cairo"
+    license = ("LGPL-2.1-only", "MPL-1.1")
+"#;
+
+struct ConanStub {
+    base: String,
+}
+
+impl ConanStub {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("failed to bind Conan stub");
+        let base = format!(
+            "http://{}",
+            listener.local_addr().expect("stub has no local addr")
+        );
+
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                serve(stream);
+            }
+        });
+
+        Self { base }
+    }
+}
+
+fn serve(mut stream: TcpStream) {
+    let mut reader = BufReader::new(stream.try_clone().expect("failed to clone stub stream"));
+    let mut request_line = String::new();
+    if reader.read_line(&mut request_line).is_err() {
+        return;
+    }
+    loop {
+        let mut line = String::new();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) if line == "\r\n" || line == "\n" => break,
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+
+    let path = request_line.split_whitespace().nth(1).unwrap_or("");
+    let (status, content_type, body) = if path.contains("//") {
+        ("404 Not Found", "text/plain", "")
+    } else {
+        match path {
+            "/v2/conans/readline/8.1.2/_/_/latest" => (
+                "200 OK",
+                "application/json",
+                r#"{"revision":"1111111111111111"}"#,
+            ),
+            "/v2/conans/readline/8.1.2/_/_/revisions/1111111111111111/files/conanfile.py" => {
+                ("200 OK", "text/plain", READLINE_RECIPE)
+            }
+            "/v2/conans/termcap/1.3.1/_/_/latest" => (
+                "200 OK",
+                "application/json",
+                r#"{"revision":"2222222222222222"}"#,
+            ),
+            "/v2/conans/termcap/1.3.1/_/_/revisions/2222222222222222/files/conanfile.py" => {
+                ("200 OK", "text/plain", TERMCAP_RECIPE)
+            }
+            "/v2/conans/ncurses/6.4/_/_/latest" => (
+                "200 OK",
+                "application/json",
+                r#"{"revision":"3333333333333333"}"#,
+            ),
+            "/v2/conans/ncurses/6.4/_/_/revisions/3333333333333333/files/conanfile.py" => {
+                ("200 OK", "text/plain", NCURSES_RECIPE)
+            }
+            "/v2/conans/xorg/system/_/_/latest" => (
+                "200 OK",
+                "application/json",
+                r#"{"revision":"4444444444444444"}"#,
+            ),
+            "/v2/conans/xorg/system/_/_/revisions/4444444444444444/files/conanfile.py" => {
+                ("200 OK", "text/plain", XORG_SYSTEM_RECIPE)
+            }
+            "/v2/conans/cairo/1.18.0/_/_/latest" => (
+                "200 OK",
+                "application/json",
+                r#"{"revision":"5555555555555555"}"#,
+            ),
+            "/v2/conans/cairo/1.18.0/_/_/revisions/5555555555555555/files/conanfile.py" => {
+                ("200 OK", "text/plain", CAIRO_RECIPE)
+            }
+            _ => ("404 Not Found", "text/plain", ""),
+        }
+    };
+
+    let _ = write!(
+        stream,
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.flush();
+}
+
+fn conan_project(root: &Path, requires: &[&str]) -> PathBuf {
+    let project = root.join("conan-project");
+    fs::create_dir_all(&project).expect("failed to create project dir");
+    let mut contents = String::from("[requires]\n");
+    for req in requires {
+        contents.push_str(req);
+        contents.push('\n');
+    }
+    fs::write(project.join("conanfile.txt"), contents).expect("failed to write conanfile.txt");
+    project
+}
+
+fn run_feluda(home: &Path, project: &Path, stub: &ConanStub, extra_args: &[&str]) -> Output {
+    let stats = home.join("requests.json");
+    Command::new(env!("CARGO_BIN_EXE_feluda"))
+        .args([
+            "--path",
+            project.to_str().expect("project path is not UTF-8"),
+        ])
+        .arg("--json")
+        .args(extra_args)
+        .env("HOME", home)
+        .env("XDG_CACHE_HOME", home.join("cache"))
+        .env("FELUDA_CLEARLYDEFINED_ENABLED", "false")
+        // Trailing slash verifies the endpoint is normalized before joining `/v2/...`.
+        .env("FELUDA_CONAN_ENDPOINT", format!("{}/", stub.base))
+        .env("FELUDA_REQUEST_STATS", &stats)
+        .output()
+        .expect("failed to run feluda binary")
+}
+
+fn parse_report(output: &Output) -> Vec<Value> {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    serde_json::from_str(stdout.trim())
+        .unwrap_or_else(|e| panic!("feluda emitted invalid JSON: {e}\n{stdout}"))
+}
+
+fn find_entry<'a>(entries: &'a [Value], name: &str) -> &'a Value {
+    entries
+        .iter()
+        .find(|entry| entry["name"] == name)
+        .unwrap_or_else(|| panic!("missing dependency {name:?} in report: {entries:#?}"))
+}
+
+#[test]
+fn conan_center_v2_resolves_licenses_transitives_and_exits_on_restrictive() {
+    let stub = ConanStub::start();
+    let dir = tempfile::tempdir().expect("failed to create temp dir");
+    let home = dir.path().join("home");
+    fs::create_dir_all(&home).expect("failed to create home dir");
+    let project = conan_project(
+        dir.path(),
+        &["readline/8.1.2", "cairo/1.18.0", "nonexistent/9.9.9"],
+    );
+
+    let output = run_feluda(&home, &project, &stub, &["--fail-on-restrictive"]);
+
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "expected exit code 1 for GPL-3.0-only readline\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let entries = parse_report(&output);
+
+    let readline = find_entry(&entries, "readline");
+    assert_eq!(readline["license"], "GPL-3.0-only");
+    assert_eq!(readline["is_restrictive"], true);
+
+    let termcap = find_entry(&entries, "termcap");
+    assert_eq!(termcap["version"], "1.3.1");
+    assert_eq!(termcap["license"], "GPL-2.0-or-later");
+    assert_eq!(termcap["is_restrictive"], true);
+
+    let ncurses = find_entry(&entries, "ncurses");
+    assert_eq!(ncurses["version"], "6.4");
+    assert_eq!(ncurses["license"], "X11");
+
+    // Non-numeric Conan version (`xorg/system`) still resolves through Conan Center v2.
+    let xorg = find_entry(&entries, "xorg");
+    assert_eq!(xorg["version"], "system");
+    assert_eq!(xorg["license"], "MIT");
+
+    // Multi-license recipe reports every declared license.
+    let cairo = find_entry(&entries, "cairo");
+    assert_eq!(cairo["license"], "LGPL-2.1-only AND MPL-1.1");
+
+    // Missing package remains Unknown.
+    let missing = find_entry(&entries, "nonexistent");
+    assert_eq!(missing["license"], "Unknown license (conan: nonexistent)");
+
+    // Recipe cache prevents double-fetching between transitive resolution and license lookup:
+    // 5 existing packages * 2 requests (/latest + /conanfile.py) + 1 missing package * 1 (/latest) = 11.
+    let stats_text = fs::read_to_string(home.join("requests.json")).expect("missing request stats");
+    let stats: Value = serde_json::from_str(&stats_text).expect("invalid request stats JSON");
+    assert_eq!(
+        stats["hosts"]["127.0.0.1"]["requests"].as_u64(),
+        Some(11),
+        "unexpected stub request tally: {stats:#?}"
+    );
+    assert!(
+        stats["hosts"].get("center2.conan.io").is_none()
+            && stats["hosts"].get("conan.io").is_none(),
+        "expected no requests to public Conan Center: {stats:#?}"
+    );
+}

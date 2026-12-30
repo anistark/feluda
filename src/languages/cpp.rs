@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Mutex, OnceLock};
 
 use crate::config::FeludaConfig;
 use crate::debug::{log, log_debug, log_error, LogLevel};
@@ -102,7 +103,10 @@ pub fn analyze_cpp_licenses(
                     &format!("Processing dependency: {name} ({version})"),
                 );
 
-                let license_result = fetch_license_for_cpp_dependency(&name, &version, no_local);
+                let license_result = match ecosystem {
+                    Ecosystem::Conan => fetch_license_from_conan_center(&name, &version),
+                    _ => fetch_license_for_cpp_dependency(&name, &version, no_local),
+                };
                 let license = Some(license_result);
                 let is_restrictive =
                     is_license_restrictive(&license, &known_licenses, config.strict);
@@ -322,33 +326,22 @@ fn resolve_conan_transitive(
     package_name: &str,
     version: &str,
 ) -> Result<Vec<(String, String)>, String> {
-    // Try to fetch dependencies from Conan Center
-    let url = format!("https://conan.io/center/api/packages/{package_name}/{version}");
+    let endpoint = conan_endpoint();
+    Ok(resolve_conan_transitive_at(
+        &endpoint,
+        package_name,
+        version,
+    ))
+}
 
-    if let Ok(response) = crate::http_stats::get(&url) {
-        if response.status().is_success() {
-            if let Ok(json) = response.json::<Value>() {
-                let mut dependencies = Vec::new();
-
-                if let Some(requires) = json.get("requires").and_then(|r| r.as_array()) {
-                    for req in requires {
-                        if let Some(req_str) = req.as_str() {
-                            if let Some(slash_pos) = req_str.find('/') {
-                                let name = &req_str[..slash_pos];
-                                let version = &req_str[slash_pos + 1..];
-                                let clean_version = version.split('@').next().unwrap_or(version);
-                                dependencies.push((name.to_string(), clean_version.to_string()));
-                            }
-                        }
-                    }
-                }
-
-                return Ok(dependencies);
-            }
-        }
-    }
-
-    Ok(Vec::new())
+fn resolve_conan_transitive_at(
+    base_url: &str,
+    package_name: &str,
+    version: &str,
+) -> Vec<(String, String)> {
+    fetch_conan_recipe_at(base_url, package_name, version)
+        .map(|recipe| parse_conan_recipe_requires(&recipe))
+        .unwrap_or_default()
 }
 
 fn resolve_cmake_transitive(
@@ -714,17 +707,653 @@ fn detect_license_in_vcpkg_install(vcpkg_root: &Path, port: &str) -> Option<Stri
     None
 }
 
-pub(crate) fn fetch_license_from_conan_center(package_name: &str, version: &str) -> String {
-    let url = format!("https://conan.io/center/api/packages/{package_name}/{version}");
+fn conan_endpoint_cell() -> &'static Mutex<Option<String>> {
+    static ENDPOINT: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+    ENDPOINT.get_or_init(|| Mutex::new(None))
+}
 
-    if let Ok(response) = crate::http_stats::get(&url) {
-        if response.status().is_success() {
-            if let Ok(json) = response.json::<Value>() {
-                if let Some(license) = json.get("license").and_then(|l| l.as_str()) {
-                    return license.to_string();
+/// Base URL of the Conan v2 API used for recipe lookups.
+///
+/// Configured through `[conan] endpoint` or `FELUDA_CONAN_ENDPOINT` via figment, read once per
+/// pass, and cleared by [`reset_conan_caches`] between `feluda watch` passes.
+fn conan_endpoint() -> String {
+    let cell = conan_endpoint_cell();
+    if let Ok(cached) = cell.lock() {
+        if let Some(endpoint) = cached.as_ref() {
+            return endpoint.clone();
+        }
+    }
+
+    let endpoint = crate::config::load_config()
+        .map(|config| config.conan.endpoint)
+        .ok()
+        .filter(|endpoint| !endpoint.trim().is_empty())
+        .map(|endpoint| endpoint.trim_end_matches('/').to_string())
+        .unwrap_or_else(|| FeludaConfig::default().conan.endpoint);
+
+    if let Ok(mut cached) = cell.lock() {
+        *cached = Some(endpoint.clone());
+    }
+
+    endpoint
+}
+
+type ConanRecipeCache = HashMap<(String, String, String), Option<String>>;
+
+/// Process-wide cache of fetched `conanfile.py` recipes keyed by `(endpoint, name, version)`.
+///
+/// Both transitive dependency resolution and license extraction read the same recipe, so caching
+/// avoids requesting the same package twice within a scan.
+fn conan_recipe_cache() -> &'static Mutex<ConanRecipeCache> {
+    static CACHE: OnceLock<Mutex<ConanRecipeCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Clear cached Conan endpoint configuration and negative recipe lookups between `feluda watch`
+/// passes.
+pub(crate) fn reset_conan_caches() {
+    if let Ok(mut cache) = conan_recipe_cache().lock() {
+        cache.retain(|_, recipe| recipe.is_some());
+    }
+    if let Ok(mut endpoint) = conan_endpoint_cell().lock() {
+        *endpoint = None;
+    }
+}
+
+/// Check that a single Conan URL path segment (package name, pinned version, or revision id)
+/// contains only safe literal path characters and cannot escape its segment.
+fn is_valid_conan_segment(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment != "."
+        && segment != ".."
+        && segment
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+'))
+}
+
+fn fetch_conan_recipe_at(base_url: &str, package_name: &str, version: &str) -> Option<String> {
+    if !is_valid_conan_segment(package_name) || !is_valid_conan_segment(version) {
+        return None;
+    }
+
+    let base = base_url.trim_end_matches('/');
+    let key = (
+        base.to_string(),
+        package_name.to_string(),
+        version.to_string(),
+    );
+
+    if let Ok(cache) = conan_recipe_cache().lock() {
+        if let Some(cached) = cache.get(&key) {
+            return cached.clone();
+        }
+    }
+
+    let recipe = fetch_conan_recipe_uncached(base, package_name, version);
+
+    if let Ok(mut cache) = conan_recipe_cache().lock() {
+        cache.insert(key, recipe.clone());
+    }
+
+    recipe
+}
+
+fn fetch_conan_recipe_uncached(
+    base_url: &str,
+    package_name: &str,
+    version: &str,
+) -> Option<String> {
+    let latest_url = format!("{base_url}/v2/conans/{package_name}/{version}/_/_/latest");
+    let latest_response = crate::http_stats::get(&latest_url).ok()?;
+    if !latest_response.status().is_success() {
+        return None;
+    }
+
+    let latest_json: Value = latest_response.json().ok()?;
+    let revision = latest_json.get("revision").and_then(|r| r.as_str())?;
+    if !is_valid_conan_segment(revision) {
+        return None;
+    }
+
+    let recipe_url = format!(
+        "{base_url}/v2/conans/{package_name}/{version}/_/_/revisions/{revision}/files/conanfile.py"
+    );
+    let recipe_response = crate::http_stats::get(&recipe_url).ok()?;
+    if !recipe_response.status().is_success() {
+        return None;
+    }
+
+    recipe_response.text().ok()
+}
+
+/// Strip a leading `<ident> =` assignment prefix from a line, returning the trimmed RHS.
+fn strip_python_assignment<'a>(line: &'a str, ident: &str) -> Option<&'a str> {
+    let rest = line.trim_start().strip_prefix(ident)?;
+    if rest
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return None;
+    }
+    let rest = rest.trim_start();
+    let rhs = rest.strip_prefix('=')?;
+    if rhs.starts_with('=') {
+        return None;
+    }
+    Some(rhs.trim_start())
+}
+
+/// Parse a single- or double-quoted Python string literal starting at `bytes[quote_idx]`.
+///
+/// Returns `(decoded_string, index_after_closing_quote)` when a valid non-f-string literal is
+/// present, or `None` if the literal is an f-string or unterminated on this line.
+fn parse_python_quoted_literal(
+    line: &str,
+    prefix_start: usize,
+    quote_idx: usize,
+) -> Option<(String, usize)> {
+    let prefix = &line[prefix_start..quote_idx];
+    if prefix.chars().any(|c| matches!(c, 'f' | 'F')) {
+        return None;
+    }
+    let is_raw = prefix.chars().any(|c| matches!(c, 'r' | 'R'));
+    let bytes = line.as_bytes();
+    let quote = *bytes.get(quote_idx)?;
+    if quote != b'"' && quote != b'\'' {
+        return None;
+    }
+
+    let mut out = String::new();
+    let mut i = quote_idx + 1;
+    let rest = &line[i..];
+    let mut chars = rest.char_indices().peekable();
+    while let Some((offset, ch)) = chars.next() {
+        let abs = i + offset;
+        if ch == '\\' {
+            if let Some((esc_off, next_ch)) = chars.next() {
+                if is_raw {
+                    out.push('\\');
+                    out.push(next_ch);
+                } else {
+                    match next_ch {
+                        '\\' => out.push('\\'),
+                        '"' => out.push('"'),
+                        '\'' => out.push('\''),
+                        'n' => out.push('\n'),
+                        'r' => out.push('\r'),
+                        't' => out.push('\t'),
+                        other => {
+                            out.push('\\');
+                            out.push(other);
+                        }
+                    }
+                }
+                let _ = esc_off;
+                continue;
+            }
+            return None;
+        }
+        if ch as u32 == quote as u32 {
+            i = abs + 1;
+            return Some((out, i));
+        }
+        out.push(ch);
+    }
+    None
+}
+
+/// Find the byte index where an optional Python string prefix (`r`, `u`, `b`, `f`, etc.) starts
+/// immediately before `quote_idx`.
+fn python_string_prefix_start(line: &str, quote_idx: usize) -> usize {
+    let bytes = line.as_bytes();
+    let mut start = quote_idx;
+    while start > 0 && bytes[start - 1].is_ascii_alphabetic() {
+        start -= 1;
+    }
+    let prefix = &line[start..quote_idx];
+    let valid_prefix = !prefix.is_empty()
+        && prefix.len() <= 2
+        && prefix
+            .bytes()
+            .all(|b| matches!(b, b'r' | b'R' | b'u' | b'U' | b'b' | b'B' | b'f' | b'F'))
+        && (start == 0 || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_'));
+    if valid_prefix {
+        start
+    } else {
+        quote_idx
+    }
+}
+
+/// Advance triple-quoted docstring state across a line. Returns `Some(remainder_after_close)`
+/// when a multiline docstring closes on this line, or `None` if the whole line is inside it.
+fn advance_triple_quote<'a>(line: &'a str, delim: &mut Option<&'static [u8]>) -> Option<&'a str> {
+    let target = (*delim)?;
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if bytes[i..].starts_with(target) {
+            *delim = None;
+            return Some(&line[i + target.len()..]);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Advance past a single-line Python quoted string literal starting at `bytes[quote_idx]`.
+fn skip_python_quoted_string(bytes: &[u8], quote_idx: usize) -> usize {
+    let quote = bytes[quote_idx];
+    let mut i = quote_idx + 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == quote {
+            return i + 1;
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+/// Update `in_triple` if `line` opens an unclosed `"""` or `'''` outside comments and normal
+/// single-line string literals.
+fn update_triple_quote_state(line: &str, delim: &mut Option<&'static [u8]>) {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(active) = *delim {
+            if bytes[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if bytes[i..].starts_with(active) {
+                *delim = None;
+                i += active.len();
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+
+        match bytes[i] {
+            b'#' => break,
+            b'"' if bytes[i..].starts_with(b"\"\"\"") => {
+                *delim = Some(b"\"\"\"");
+                i += 3;
+            }
+            b'\'' if bytes[i..].starts_with(b"'''") => {
+                *delim = Some(b"'''");
+                i += 3;
+            }
+            b'"' | b'\'' => i = skip_python_quoted_string(bytes, i),
+            _ => i += 1,
+        }
+    }
+}
+
+/// Collect static string items from a Python RHS expression (a single string, tuple, list, or
+/// unparenthesized comma-separated tuple), spanning continuation lines while brackets are open
+/// or a line ends with `\`.
+fn collect_python_rhs_strings(
+    lines: &[&str],
+    start_idx: usize,
+    first_rhs: &str,
+) -> (Vec<String>, usize) {
+    let mut items: Vec<String> = Vec::new();
+    let mut current_item: Option<String> = None;
+    let mut current_invalid = false;
+    let mut depth: usize = 0;
+    let mut idx = start_idx;
+
+    let flush_item = |items: &mut Vec<String>, current: &mut Option<String>, invalid: &mut bool| {
+        if !*invalid {
+            if let Some(s) = current.take() {
+                if !s.trim().is_empty() {
+                    items.push(s);
+                }
+            }
+        } else {
+            *current = None;
+        }
+        *invalid = false;
+    };
+
+    loop {
+        let segment = if idx == start_idx {
+            first_rhs
+        } else {
+            match lines.get(idx) {
+                Some(line) => *line,
+                None => break,
+            }
+        };
+
+        let bytes = segment.as_bytes();
+        let mut i = 0;
+        let mut trailing_continuation = false;
+
+        while i < bytes.len() {
+            match bytes[i] {
+                b'#' => break,
+                b' ' | b'\t' | b'\r' => i += 1,
+                b'\\' if segment[i + 1..].trim().is_empty() => {
+                    trailing_continuation = true;
+                    break;
+                }
+                b'(' | b'[' => {
+                    depth += 1;
+                    i += 1;
+                }
+                b')' | b']' => {
+                    depth = depth.saturating_sub(1);
+                    flush_item(&mut items, &mut current_item, &mut current_invalid);
+                    i += 1;
+                }
+                b',' => {
+                    flush_item(&mut items, &mut current_item, &mut current_invalid);
+                    i += 1;
+                }
+                b'"' | b'\'' => {
+                    let prefix_start = python_string_prefix_start(segment, i);
+                    if let Some((literal, next_i)) =
+                        parse_python_quoted_literal(segment, prefix_start, i)
+                    {
+                        current_item
+                            .get_or_insert_with(String::new)
+                            .push_str(&literal);
+                        i = next_i;
+                    } else {
+                        // Skip over an f-string or unparseable literal and mark this item invalid.
+                        current_invalid = true;
+                        i = skip_python_quoted_string(bytes, i);
+                    }
+                }
+                _ => {
+                    // Check if this is a string prefix immediately followed by a quote (e.g. `r"..."`).
+                    let mut j = i;
+                    while j < bytes.len() && bytes[j].is_ascii_alphabetic() {
+                        j += 1;
+                    }
+                    if j > i && j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
+                        i = j;
+                    } else {
+                        current_invalid = true;
+                        i += 1;
+                    }
                 }
             }
         }
+
+        if depth == 0 && !trailing_continuation {
+            break;
+        }
+        idx += 1;
+    }
+
+    flush_item(&mut items, &mut current_item, &mut current_invalid);
+    (items, idx)
+}
+
+/// Extract the `license` attribute from a Conan `conanfile.py` recipe read as plain text.
+///
+/// Supports single strings, tuples, and lists (single- or multi-line, single or double quotes).
+/// When a recipe lists multiple licenses, distinct entries are joined with `" AND "` to form a
+/// single SPDX-style expression, matching how multi-license Go modules are reported.
+fn parse_conan_recipe_licenses(recipe: &str) -> Option<String> {
+    let lines: Vec<&str> = recipe.lines().collect();
+    let mut in_triple: Option<&'static [u8]> = None;
+    let mut i = 0;
+
+    while i < lines.len() {
+        let raw_line = lines[i];
+        let line = if in_triple.is_some() {
+            match advance_triple_quote(raw_line, &mut in_triple) {
+                Some(rest) => rest,
+                None => {
+                    i += 1;
+                    continue;
+                }
+            }
+        } else {
+            raw_line
+        };
+
+        if let Some(rhs) = strip_python_assignment(line, "license") {
+            let (raw_items, end_idx) = collect_python_rhs_strings(&lines, i, rhs);
+            let mut licenses: Vec<String> = Vec::new();
+            for item in raw_items {
+                let trimmed = item.trim();
+                if !trimmed.is_empty() && !licenses.iter().any(|existing| existing == trimmed) {
+                    licenses.push(trimmed.to_string());
+                }
+            }
+            if !licenses.is_empty() {
+                if licenses.len() == 1 {
+                    return licenses.into_iter().next();
+                }
+                let joined = licenses
+                    .into_iter()
+                    .map(|lic| {
+                        if lic.to_ascii_uppercase().contains(" OR ")
+                            && !(lic.starts_with('(') && lic.ends_with(')'))
+                        {
+                            format!("({lic})")
+                        } else {
+                            lic
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" AND ");
+                return Some(joined);
+            }
+            i = end_idx + 1;
+            continue;
+        }
+
+        update_triple_quote_state(line, &mut in_triple);
+        i += 1;
+    }
+
+    None
+}
+
+/// Parse a Conan package reference such as `"termcap/1.3.1"`, `"openssl/1.1.1k@user/channel"`,
+/// or `"zlib/1.2.13#rev"` into `(name, version)`.
+fn parse_conan_reference(raw: &str) -> Option<(String, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('{') || trimmed.contains('}') {
+        return None;
+    }
+    let (name, rest) = trimmed.split_once('/')?;
+    let name = name.trim();
+    let version = rest.split(['@', '#']).next().unwrap_or(rest).trim();
+    if name.is_empty()
+        || version.is_empty()
+        || version.contains('/')
+        || !is_valid_conan_segment(name)
+    {
+        return None;
+    }
+    Some((name.to_string(), version.to_string()))
+}
+
+/// Extract the first positional string argument of a `self.requires(...)` call starting right
+/// after the opening `(` at `(line_idx, open_col)`.
+fn extract_first_call_string_arg(
+    lines: &[&str],
+    line_idx: usize,
+    open_col: usize,
+) -> Option<String> {
+    let mut idx = line_idx;
+    let mut col = open_col;
+    let mut value = String::new();
+    let mut saw_string = false;
+
+    while let Some(line) = lines.get(idx) {
+        let bytes = line.as_bytes();
+        let mut i = col;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'#' => break,
+                b' ' | b'\t' | b'\r' => i += 1,
+                b',' | b')' => {
+                    return if saw_string && !value.trim().is_empty() {
+                        Some(value)
+                    } else {
+                        None
+                    };
+                }
+                b'"' | b'\'' => {
+                    let prefix_start = python_string_prefix_start(line, i);
+                    let (lit, next_i) = parse_python_quoted_literal(line, prefix_start, i)?;
+                    value.push_str(&lit);
+                    saw_string = true;
+                    i = next_i;
+                }
+                _ => {
+                    let mut j = i;
+                    while j < bytes.len() && bytes[j].is_ascii_alphabetic() {
+                        j += 1;
+                    }
+                    if j > i && j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
+                        i = j;
+                    } else {
+                        // First argument is dynamic (e.g. variable, f-string, concatenation).
+                        return None;
+                    }
+                }
+            }
+        }
+        idx += 1;
+        col = 0;
+    }
+
+    None
+}
+
+/// Extract runtime dependencies declared in a Conan `conanfile.py` recipe read as plain text.
+///
+/// Reads both class-level `requires = ...` attributes and `self.requires(...)` calls while
+/// ignoring comments, docstrings, `tool_requires` / `build_requires` / `test_requires`,
+/// component `cpp_info...requires`, and dynamic expressions such as f-strings.
+fn parse_conan_recipe_requires(recipe: &str) -> Vec<(String, String)> {
+    let lines: Vec<&str> = recipe.lines().collect();
+    let mut deps: Vec<(String, String)> = Vec::new();
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    let mut in_triple: Option<&'static [u8]> = None;
+    let mut i = 0;
+
+    let mut push_ref = |raw: &str| {
+        if let Some(pair) = parse_conan_reference(raw) {
+            if seen.insert(pair.clone()) {
+                deps.push(pair);
+            }
+        }
+    };
+
+    while i < lines.len() {
+        let raw_line = lines[i];
+        let (line, line_offset) = if in_triple.is_some() {
+            match advance_triple_quote(raw_line, &mut in_triple) {
+                Some(rest) => (rest, raw_line.len() - rest.len()),
+                None => {
+                    i += 1;
+                    continue;
+                }
+            }
+        } else {
+            (raw_line, 0)
+        };
+
+        if let Some(rhs) = strip_python_assignment(line, "requires") {
+            let (items, end_idx) = collect_python_rhs_strings(&lines, i, rhs);
+            for item in items {
+                push_ref(&item);
+            }
+            i = end_idx + 1;
+            continue;
+        }
+
+        // Scan outside strings and comments for `self.requires(...)` calls.
+        let bytes = line.as_bytes();
+        let mut pos = 0;
+        while pos < bytes.len() {
+            if let Some(active) = in_triple {
+                if bytes[pos] == b'\\' {
+                    pos += 2;
+                    continue;
+                }
+                if bytes[pos..].starts_with(active) {
+                    in_triple = None;
+                    pos += active.len();
+                } else {
+                    pos += 1;
+                }
+                continue;
+            }
+
+            match bytes[pos] {
+                b'#' => break,
+                b'"' if bytes[pos..].starts_with(b"\"\"\"") => {
+                    in_triple = Some(b"\"\"\"");
+                    pos += 3;
+                }
+                b'\'' if bytes[pos..].starts_with(b"'''") => {
+                    in_triple = Some(b"'''");
+                    pos += 3;
+                }
+                b'"' | b'\'' => pos = skip_python_quoted_string(bytes, pos),
+                b's' if bytes[pos..].starts_with(b"self.requires") => {
+                    let prev_ok = pos == 0
+                        || !(bytes[pos - 1].is_ascii_alphanumeric() || bytes[pos - 1] == b'_');
+                    let after = pos + "self.requires".len();
+                    let next_ok = bytes
+                        .get(after)
+                        .is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_');
+                    if prev_ok && next_ok {
+                        let mut k = after;
+                        while k < bytes.len() && matches!(bytes[k], b' ' | b'\t') {
+                            k += 1;
+                        }
+                        if bytes.get(k) == Some(&b'(') {
+                            if let Some(arg) =
+                                extract_first_call_string_arg(&lines, i, line_offset + k + 1)
+                            {
+                                push_ref(&arg);
+                            }
+                            pos = k + 1;
+                            continue;
+                        }
+                    }
+                    pos += 1;
+                }
+                _ => pos += 1,
+            }
+        }
+
+        i += 1;
+    }
+
+    deps
+}
+
+pub(crate) fn fetch_license_from_conan_center(package_name: &str, version: &str) -> String {
+    let endpoint = conan_endpoint();
+    fetch_license_from_conan_center_at(&endpoint, package_name, version)
+}
+
+fn fetch_license_from_conan_center_at(base_url: &str, package_name: &str, version: &str) -> String {
+    if let Some(license) = fetch_conan_recipe_at(base_url, package_name, version)
+        .and_then(|recipe| parse_conan_recipe_licenses(&recipe))
+    {
+        return license;
     }
 
     // No local fallback for Conan: its content-addressed cache (~/.conan2/p/<hash>) can't be
@@ -891,5 +1520,223 @@ find_package(OpenSSL REQUIRED)
 
         // Should be empty since no build files exist
         assert!(result.is_empty());
+    }
+
+    #[test]
+    fn test_parse_conan_recipe_licenses_variants() {
+        let single_double = r#"
+class ReadlineConan(ConanFile):
+    name = "readline"
+    license = "GPL-3.0-only"
+"#;
+        assert_eq!(
+            parse_conan_recipe_licenses(single_double),
+            Some("GPL-3.0-only".to_string())
+        );
+
+        let single_quote_with_comment = r#"
+class FooConan(ConanFile):
+    # license = "Wrong-1.0"
+    license = 'MIT'  # inline comment with "Fake-1.0"
+"#;
+        assert_eq!(
+            parse_conan_recipe_licenses(single_quote_with_comment),
+            Some("MIT".to_string())
+        );
+
+        let tuple_single_line = r#"
+class CairoConan(ConanFile):
+    license = ("LGPL-2.1-only", "MPL-1.1")
+"#;
+        assert_eq!(
+            parse_conan_recipe_licenses(tuple_single_line),
+            Some("LGPL-2.1-only AND MPL-1.1".to_string())
+        );
+
+        let list_multiline_with_comments_and_utf8 = r#"
+class MultiConan(ConanFile):
+    """Docstring mentioning copyright © 2024
+    license = "Ignored-In-Docstring"
+    """
+    license_contents = "Ignored-Attr"
+    license = [
+        "IJG",
+        # "Not-A-License",
+        'BSD-3-Clause',
+        "Zlib",
+        "IJG",
+    ]
+"#;
+        assert_eq!(
+            parse_conan_recipe_licenses(list_multiline_with_comments_and_utf8),
+            Some("IJG AND BSD-3-Clause AND Zlib".to_string())
+        );
+
+        let unparenthesized_tuple = r#"
+class UnparenConan(ConanFile):
+    license = "MIT OR Apache-2.0", "BSD-3-Clause"
+"#;
+        assert_eq!(
+            parse_conan_recipe_licenses(unparenthesized_tuple),
+            Some("(MIT OR Apache-2.0) AND BSD-3-Clause".to_string())
+        );
+
+        let missing_or_none = r#"
+class NoneConan(ConanFile):
+    license = None
+"#;
+        assert_eq!(parse_conan_recipe_licenses(missing_or_none), None);
+    }
+
+    #[test]
+    fn test_parse_conan_recipe_requires_variants() {
+        let recipe = r#"
+class SampleConan(ConanFile):
+    """Docstring with self.requires("ignored-doc/1.0") and © utf8"""
+    requires = (
+        "zlib/1.2.13",
+        "openssl/1.1.1k@user/stable",
+    )
+    tool_requires = ["cmake/3.27.0"]
+    build_requires = "ninja/1.11.1"
+
+    def requirements(self):
+        # self.requires("commented/1.0")
+        self.requires("termcap/1.3.1")
+        self.requires(
+            'ncurses/6.4#abcdef123',
+            transitive_headers=True,
+            options={"key": "not/a/dep"},
+        )
+        self.requires(f"dynamic/{self.version}")
+        self.requires("termcap/1.3.1")
+        self.tool_requires("nasm/2.15.05")
+        self.test_requires("gtest/1.14.0")
+
+    def package_info(self):
+        self.cpp_info.components["ssl"].requires = ["crypto"]
+        msg = 'self.requires("inside-string/1.0")'
+"#;
+        assert_eq!(
+            parse_conan_recipe_requires(recipe),
+            vec![
+                ("zlib".to_string(), "1.2.13".to_string()),
+                ("openssl".to_string(), "1.1.1k".to_string()),
+                ("termcap".to_string(), "1.3.1".to_string()),
+                ("ncurses".to_string(), "6.4".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_conan_center_v2_stub_license_and_transitive() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_server = Arc::clone(&hits);
+
+        let handle = thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).is_err() {
+                    break;
+                }
+                loop {
+                    let mut line = String::new();
+                    match reader.read_line(&mut line) {
+                        Ok(0) => break,
+                        Ok(_) if line == "\r\n" || line == "\n" => break,
+                        Ok(_) => {}
+                        Err(_) => break,
+                    }
+                }
+                let path = req_line.split_whitespace().nth(1).unwrap_or("");
+                if path == "/__shutdown" {
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    break;
+                }
+                hits_server.fetch_add(1, Ordering::SeqCst);
+
+                let (status, content_type, body) = match path {
+                    "/v2/conans/readline/8.1.2/_/_/latest" => (
+                        "200 OK",
+                        "application/json",
+                        r#"{"revision":"rev_readline","time":"2026-01-01T00:00:00Z"}"#,
+                    ),
+                    "/v2/conans/readline/8.1.2/_/_/revisions/rev_readline/files/conanfile.py" => (
+                        "200 OK",
+                        "text/plain",
+                        "class ReadlineConan(ConanFile):\n    license = \"GPL-3.0-only\"\n    def requirements(self):\n        self.requires(\"termcap/1.3.1\")\n",
+                    ),
+                    "/v2/conans/cairo/1.18.0/_/_/latest" => (
+                        "200 OK",
+                        "application/json",
+                        r#"{"revision":"rev_cairo"}"#,
+                    ),
+                    "/v2/conans/cairo/1.18.0/_/_/revisions/rev_cairo/files/conanfile.py" => (
+                        "200 OK",
+                        "text/plain",
+                        "class CairoConan(ConanFile):\n    license = (\"LGPL-2.1-only\", \"MPL-1.1\")\n",
+                    ),
+                    _ => ("404 Not Found", "text/plain", ""),
+                };
+
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.flush();
+            }
+        });
+
+        let base = format!("http://{addr}/");
+
+        // Transitive lookup populates cache; subsequent license lookup reuses it (2 HTTP requests total).
+        let transitive = resolve_conan_transitive_at(&base, "readline", "8.1.2");
+        assert_eq!(
+            transitive,
+            vec![("termcap".to_string(), "1.3.1".to_string())]
+        );
+        let hits_after_transitive = hits.load(Ordering::SeqCst);
+        assert_eq!(hits_after_transitive, 2);
+
+        let license = fetch_license_from_conan_center_at(&base, "readline", "8.1.2");
+        assert_eq!(license, "GPL-3.0-only");
+        assert_eq!(hits.load(Ordering::SeqCst), hits_after_transitive);
+
+        // Multi-license tuple reports every license.
+        assert_eq!(
+            fetch_license_from_conan_center_at(&base, "cairo", "1.18.0"),
+            "LGPL-2.1-only AND MPL-1.1"
+        );
+
+        // Unknown package/version falls back to Unknown.
+        assert_eq!(
+            fetch_license_from_conan_center_at(&base, "missing", "9.9.9"),
+            "Unknown license (conan: missing)"
+        );
+
+        // Invalid path segments never hit the network and fall back to Unknown.
+        let hits_before_invalid = hits.load(Ordering::SeqCst);
+        assert_eq!(
+            fetch_license_from_conan_center_at(&base, "zlib", "[>=1.2.11 <2]"),
+            "Unknown license (conan: zlib)"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), hits_before_invalid);
+
+        let _ = crate::http_stats::get(&format!("http://{addr}/__shutdown"));
+        let _ = handle.join();
     }
 }
