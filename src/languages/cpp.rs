@@ -514,28 +514,44 @@ fn parse_conanfile_py(conanfile_path: &Path) -> Result<Vec<(String, String)>, St
     let content = fs::read_to_string(conanfile_path)
         .map_err(|e| format!("Failed to read conanfile.py: {e}"))?;
 
+    // `requires = ...` takes one string, or several with or without brackets around them.
+    let attribute_regex = Regex::new(
+        r#"(?m)^[ \t]*requires[ \t]*=[ \t]*(?:\[((?:"[^"\n]*"|'[^'\n]*'|#[^\n]*|[^\]"'#])*)|\(((?:"[^"\n]*"|'[^'\n]*'|#[^\n]*|\((?:"[^"\n]*"|'[^'\n]*'|#[^\n]*|[^)"'#])*\)|[^()"'#])*)|((?:[ \t,]|"[^"\n]*"|'[^'\n]*')+))"#,
+    )
+    .map_err(|e| format!("Failed to compile requires regex: {e}"))?;
+    let string_regex = Regex::new(r#"#[^\n]*|["']([^"'\n]+)["']"#)
+        .map_err(|e| format!("Failed to compile dependency regex: {e}"))?;
+    let call_regex = Regex::new(r#"(?m)^[^#\n]*?\bself\.requires\s*\(\s*["']([^"'\n]+)["']"#)
+        .map_err(|e| format!("Failed to compile requires call regex: {e}"))?;
+
+    let mut references = Vec::new();
+    for attribute in attribute_regex.captures_iter(&content) {
+        if let Some(list) = attribute
+            .get(1)
+            .or_else(|| attribute.get(2))
+            .or_else(|| attribute.get(3))
+        {
+            references.extend(
+                string_regex
+                    .captures_iter(list.as_str())
+                    .filter_map(|cap| cap.get(1)),
+            );
+        }
+    }
+    references.extend(
+        call_regex
+            .captures_iter(&content)
+            .filter_map(|cap| cap.get(1)),
+    );
+
     let mut dependencies = Vec::new();
-
-    let requires_regex = Regex::new(r#"requires\s*=\s*\[(.*?)\]"#)
-        .map_err(|e| format!("Failed to compile requires regex: {e}"))?;
-
-    if let Some(cap) = requires_regex.captures(&content) {
-        if let Some(requires_content) = cap.get(1) {
-            let req_str = requires_content.as_str();
-
-            let dep_regex = Regex::new(r#""([^"]+)""#)
-                .map_err(|e| format!("Failed to compile dependency regex: {e}"))?;
-
-            for dep_cap in dep_regex.captures_iter(req_str) {
-                if let Some(dep_str) = dep_cap.get(1) {
-                    let dep = dep_str.as_str();
-                    if let Some(slash_pos) = dep.find('/') {
-                        let name = &dep[..slash_pos];
-                        let version = &dep[slash_pos + 1..];
-                        let clean_version = version.split('@').next().unwrap_or(version);
-                        dependencies.push((name.to_string(), clean_version.to_string()));
-                    }
-                }
+    for reference in references {
+        if let Some((name, version)) = reference.as_str().split_once('/') {
+            let clean_version = version.split('@').next().unwrap_or(version);
+            let dependency = (name.to_string(), clean_version.to_string());
+            // A recipe can ask for the same package in more than one branch of an `if`.
+            if !dependencies.contains(&dependency) {
+                dependencies.push(dependency);
             }
         }
     }
@@ -1475,6 +1491,81 @@ cmake
         assert!(result
             .iter()
             .any(|(name, version)| name == "zlib" && version == "1.2.11"));
+    }
+
+    fn conanfile_py_dependencies(body: &str) -> Vec<String> {
+        let temp_dir = TempDir::new().unwrap();
+        let conanfile = temp_dir.path().join("conanfile.py");
+        fs::write(
+            &conanfile,
+            format!("from conan import ConanFile\n\n\nclass App(ConanFile):\n{body}"),
+        )
+        .unwrap();
+        parse_conanfile_py(&conanfile)
+            .unwrap()
+            .iter()
+            .map(|(name, version)| format!("{name}/{version}"))
+            .collect()
+    }
+
+    #[test]
+    fn test_parse_conanfile_py_requirements_method() {
+        let body = r#"    def requirements(self):
+        self.requires ("readline/8.1.2")
+        self.requires('zlib/1.2.13@', transitive_headers=True)
+        # self.requires("commented/1.0")
+        if self.settings.os == "Linux":
+            self.requires("zlib/1.2.13")
+        self.requires(
+            "fmt/10.2.1",
+            force=True,
+        )
+
+    def build_requirements(self):
+        self.tool_requires("cmake/3.27.1")
+"#;
+        assert_eq!(
+            conanfile_py_dependencies(body),
+            ["readline/8.1.2", "zlib/1.2.13", "fmt/10.2.1"]
+        );
+    }
+
+    #[test]
+    fn test_parse_conanfile_py_requires_attribute() {
+        for body in [
+            "    requires = [\"zlib/1.2.13\", \"fmt/10.2.1\"]\n",
+            "    requires = [\n        \"zlib/1.2.13\",\n        # \"old/1.0\",\n        'fmt/10.2.1',\n    ]\n",
+            "    requires = (\"zlib/1.2.13\", \"fmt/10.2.1\")\n",
+            "    requires = \"zlib/1.2.13\", \"fmt/10.2.1\"\n    generators = \"CMakeDeps\"\n",
+            "    build_requires = [\"cmake/3.27.1\"]\n    requires = [\"zlib/1.2.13\", \"fmt/10.2.1\"]\n",
+        ] {
+            assert_eq!(
+                conanfile_py_dependencies(body),
+                ["zlib/1.2.13", "fmt/10.2.1"],
+                "{body}"
+            );
+        }
+        assert_eq!(
+            conanfile_py_dependencies("    requires = \"zlib/1.2.13\"\n"),
+            ["zlib/1.2.13"]
+        );
+    }
+
+    #[test]
+    fn test_parse_conanfile_py_requires_with_other_items() {
+        for body in [
+            "    requires = [\"zlib/1.2.13\", EXTRA, \"readline/8.1.2\"]\n",
+            "    requires = [f\"zlib/{V}\", \"readline/8.1.2\"]\n",
+            "    requires = [\"zlib/%s\" % V, \"readline/8.1.2\"]\n",
+            "    requires = [(\"readline/8.1.2\", \"private\"), \"zlib/1.2.13\"]\n",
+            "    requires = ((\"readline/8.1.2\", \"private\"), \"zlib/1.2.13\")\n",
+        ] {
+            let dependencies = conanfile_py_dependencies(body);
+            assert!(
+                dependencies.contains(&"readline/8.1.2".to_string()),
+                "{body}{dependencies:?}"
+            );
+        }
     }
 
     #[test]
