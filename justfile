@@ -87,6 +87,20 @@ update-spdx-ids:
     @git diff --stat -- "{{SPDX_IDS}}"
     @echo "✅ {{SPDX_IDS}} updated. Run 'just test' before committing it."
 
+SPDX_NAMES := "config/spdx_license_names.txt"
+SPDX_NAMES_SOURCE := "https://raw.githubusercontent.com/spdx/license-list-data/main/json/licenses.json"
+
+# Refresh the SPDX license titles registry wording is matched against (needs curl and jq)
+update-spdx-names:
+    @echo "🔄 Fetching the SPDX license titles from spdx/license-list-data..."
+    @tmp=$(mktemp) && trap 'rm -f "$tmp"' EXIT && \
+        grep '^#' "{{SPDX_NAMES}}" > "$tmp" && \
+        curl -fsSL "{{SPDX_NAMES_SOURCE}}" | jq -er '.licenses | map(select(.isDeprecatedLicenseId | not)) | sort_by(.licenseId)[] | "\(.licenseId)\t\(.name)"' >> "$tmp" && \
+        echo "   $(grep -vc '^#' "{{SPDX_NAMES}}") titles before, $(grep -vc '^#' "$tmp") after" && \
+        cp "$tmp" "{{SPDX_NAMES}}"
+    @git diff --stat -- "{{SPDX_NAMES}}"
+    @echo "✅ {{SPDX_NAMES}} updated. Run 'just test' before committing it."
+
 # Publish the crate to crates.io
 publish RELEASE_TYPE="": build test-release package
     cargo publish
@@ -185,6 +199,8 @@ examples:
     @echo "Run: feluda --path examples/cpp-example"
     @echo "\n📦 Ruby Example:"
     @echo "Run: feluda --path examples/ruby-example"
+    @echo "\n📦 Julia Example:"
+    @echo "Run: feluda --path examples/julia-example"
 
 # Test Feluda on all example projects
 test-examples:
@@ -203,6 +219,8 @@ test-examples:
     ./target/debug/feluda --path examples/cpp-example || cargo run -- --path examples/cpp-example
     @echo "\n📦 Testing Ruby Example:"
     ./target/debug/feluda --path examples/ruby-example || cargo run -- --path examples/ruby-example
+    @echo "\n📦 Testing Julia Example:"
+    ./target/debug/feluda --path examples/julia-example || cargo run -- --path examples/julia-example
 
 # Documentation variables
 DOCS_DIR := "docs"

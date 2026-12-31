@@ -5,6 +5,7 @@ pub mod cpp;
 pub mod dotnet;
 pub mod go;
 pub mod java;
+pub mod julia;
 pub mod node;
 pub mod python;
 pub mod r;
@@ -63,8 +64,7 @@ pub(crate) fn with_lookup_pool<R: Send>(config: &FeludaConfig, op: impl FnOnce()
 ///
 /// Returns `None` for ecosystems with no registry to ask — OS packages, Conan, and the generic
 /// bucket — and for any lookup that came back without a real license. `no_local` is the caller's
-/// `--no-local`: the Maven arm reads the local repository first, so a run that asked not to read it
-/// must say so here too.
+/// `--no-local`, skipping local cache/library probes in every ecosystem that has one.
 pub fn resolve_license_for(
     ecosystem: Ecosystem,
     name: &str,
@@ -79,8 +79,10 @@ pub fn resolve_license_for(
     let license = match ecosystem {
         Ecosystem::Cargo => rust::fetch_license_from_crates_io(name, version),
         Ecosystem::Npm => node::get_license_from_npm_registry_api(name, version),
-        Ecosystem::Golang => Some(go::fetch_license_for_go_dependency(name, version)),
-        Ecosystem::Pypi => Some(python::fetch_license_for_python_dependency(name, version)),
+        Ecosystem::Golang => Some(go::fetch_license_for_go_dependency(name, version, no_local)),
+        Ecosystem::Pypi => Some(python::fetch_license_for_python_dependency(
+            name, version, no_local,
+        )),
         Ecosystem::Maven => {
             // Maven display names are `groupId:artifactId`; without a group there is nothing to
             // build a repository path from.
@@ -92,13 +94,20 @@ pub fn resolve_license_for(
                 no_local,
             ))
         }
-        Ecosystem::Gem => Some(ruby::fetch_ruby_license(name, version)),
-        Ecosystem::Nuget => Some(dotnet::fetch_license_for_nuget_package(name, version)),
-        Ecosystem::Cran => Some(r::fetch_license_for_r_dependency(name, version)),
+        Ecosystem::Gem => Some(ruby::fetch_ruby_license(name, version, no_local)),
+        Ecosystem::Nuget => Some(dotnet::fetch_license_for_nuget_package(
+            name, version, no_local,
+        )),
+        Ecosystem::Cran => Some(r::fetch_license_for_r_dependency(name, version, no_local)),
         // Conan Center answers by name and version, but only for packages it hosts; every other
         // ecosystem here has no registry at all.
         Ecosystem::Conan => Some(cpp::fetch_license_from_conan_center(name, version)),
-        Ecosystem::Deb | Ecosystem::Rpm | Ecosystem::Apk | Ecosystem::Generic => None,
+        // A Julia package is identified by its UUID, which a bare name and version do not carry.
+        Ecosystem::Julia
+        | Ecosystem::Deb
+        | Ecosystem::Rpm
+        | Ecosystem::Apk
+        | Ecosystem::Generic => None,
     };
 
     // Analyzers spell a failed lookup several ways ("Unknown", "Unknown license for x: 1.0").
@@ -132,6 +141,7 @@ pub enum Language {
     Cpp(&'static [&'static str]),
     DotNet(&'static [&'static str]),
     Java(&'static [&'static str]),
+    Julia(&'static [&'static str]),
     Rust(&'static str),
     Node(&'static str),
     Go(&'static str),
@@ -155,6 +165,7 @@ impl Language {
             "configure.ac" | "configure.in" | "Makefile" => Some(Language::C(&C_PATHS[..])),
             "CMakeLists.txt" => Some(Language::Cpp(&CPP_PATHS[..])),
             "Gemfile" | "Gemfile.lock" => Some(Language::Ruby(&RUBY_PATHS[..])),
+            "JuliaProject.toml" | "Project.toml" => Some(Language::Julia(&JULIA_PATHS[..])),
             _ => {
                 if file_name.ends_with(".csproj")
                     || file_name.ends_with(".fsproj")
@@ -202,6 +213,9 @@ pub const R_PATHS: [&str; 2] = ["DESCRIPTION", "renv.lock"];
 
 /// Ruby project file patterns
 pub const RUBY_PATHS: [&str; 2] = ["Gemfile.lock", "Gemfile"];
+
+/// Julia project file patterns, in the order Pkg prefers them
+pub const JULIA_PATHS: [&str; 2] = ["JuliaProject.toml", "Project.toml"];
 
 /// .NET project file patterns
 pub const DOTNET_PATHS: [&str; 4] = [".csproj", ".fsproj", ".vbproj", ".slnx"];

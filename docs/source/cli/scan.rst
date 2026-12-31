@@ -423,3 +423,7 @@ Feluda exits with failure if any dependency violates the compatibility matrix.
      - Exit non-zero when restrictive licenses are found
    * - ``--fail-on-incompatible``
      - Exit non-zero when incompatible licenses are found
+
+**Files Feluda can't read:**
+
+A manifest or lockfile that can't be parsed, for example because of leftover merge conflict markers, is named on stderr with the reason. So is a ``Cargo.toml`` when ``cargo metadata`` fails. With either flag Feluda then exits non-zero, even if it could read the other projects in the directory.

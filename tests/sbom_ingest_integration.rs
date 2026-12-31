@@ -449,3 +449,199 @@ fn spdx_2_2_documents_ingest_and_validate() {
         .to_string()
         .contains("may not be fully supported"));
 }
+
+/// Licenses stated the way registries word them, one per component: an id, a title, a CRAN version
+/// constraint, a title with no version, a Maven title and a CRAN template entry (#295).
+const WORDED: &[(&str, &str)] = &[
+    ("by-id", "GPL-3.0"),
+    ("by-title", "GNU General Public License v3.0"),
+    ("by-constraint", "GPL (>= 2)"),
+    ("unversioned", "GNU Lesser General Public License"),
+    ("maven", "Apache License, Version 2.0"),
+    ("cran", "MIT + file LICENSE"),
+];
+
+fn worded_cyclonedx(dir: &Path) -> String {
+    let components: Vec<Value> = WORDED
+        .iter()
+        .map(|(name, license)| {
+            serde_json::json!({
+                "type": "library",
+                "name": name,
+                "version": "1.0.0",
+                "purl": format!("pkg:cargo/{name}@1.0.0"),
+                "licenses": [{ "license": { "name": license } }],
+            })
+        })
+        .collect();
+    let document = serde_json::json!({
+        "bomFormat": "CycloneDX",
+        "specVersion": "1.6",
+        "version": 1,
+        "components": components,
+    });
+    write_fixture(dir, "worded.cdx.json", &document.to_string())
+}
+
+fn names(report: &[Value]) -> Vec<&str> {
+    report
+        .iter()
+        .map(|entry| entry["name"].as_str().unwrap())
+        .collect()
+}
+
+#[test]
+fn registry_wording_is_reported_as_the_spdx_id_it_names() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = worded_cyclonedx(temp.path());
+
+    let report = report(&feluda(&[
+        "--sbom-input",
+        &path,
+        "--json",
+        "--project-license",
+        "MIT",
+    ]));
+    assert_eq!(report.len(), WORDED.len(), "{report:#?}");
+
+    // (name, license, the wording kept beside it, restrictive, compatibility)
+    let expected = [
+        ("by-id", "GPL-3.0", None, true, "Incompatible"),
+        (
+            "by-title",
+            "GPL-3.0",
+            Some("GNU General Public License v3.0"),
+            true,
+            "Incompatible",
+        ),
+        (
+            "by-constraint",
+            "GPL-2.0-or-later",
+            Some("GPL (>= 2)"),
+            true,
+            "Incompatible",
+        ),
+        // No version, so no id: the wording stays, and the family still makes it restrictive.
+        (
+            "unversioned",
+            "GNU Lesser General Public License",
+            None,
+            true,
+            "Incompatible",
+        ),
+        (
+            "maven",
+            "Apache-2.0",
+            Some("Apache License, Version 2.0"),
+            false,
+            "Compatible",
+        ),
+        (
+            "cran",
+            "MIT",
+            Some("MIT + file LICENSE"),
+            false,
+            "Compatible",
+        ),
+    ];
+    for (name, license, stated, restrictive, compatibility) in expected {
+        let entry = find(&report, name);
+        assert_eq!(entry["license"], license, "{name}");
+        assert_eq!(entry["is_restrictive"], restrictive, "{name}");
+        assert_eq!(entry["compatibility"], compatibility, "{name}");
+        match stated {
+            Some(stated) => assert_eq!(entry["stated_license"], stated, "{name}"),
+            None => assert!(entry.get("stated_license").is_none(), "{name}: {entry:#}"),
+        }
+    }
+    // The approval table knows these by their bare id, modifier or not.
+    for name in ["by-id", "by-title", "by-constraint", "maven", "cran"] {
+        assert_eq!(find(&report, name)["osi_status"], "Approved", "{name}");
+    }
+}
+
+#[test]
+fn filters_and_every_report_format_use_the_mapped_id() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = worded_cyclonedx(temp.path());
+
+    let restrictive = report(&feluda(&["--sbom-input", &path, "--restrictive", "--json"]));
+    assert_eq!(
+        names(&restrictive),
+        ["by-id", "by-title", "by-constraint", "unversioned"]
+    );
+
+    let incompatible = report(&feluda(&[
+        "--sbom-input",
+        &path,
+        "--incompatible",
+        "--project-license",
+        "MIT",
+        "--json",
+    ]));
+    assert_eq!(
+        names(&incompatible),
+        ["by-id", "by-title", "by-constraint", "unversioned"]
+    );
+
+    let approved = report(&feluda(&[
+        "--sbom-input",
+        &path,
+        "--osi",
+        "approved",
+        "--json",
+    ]));
+    assert_eq!(
+        names(&approved),
+        ["by-id", "by-title", "by-constraint", "maven", "cran"]
+    );
+
+    let stdout = |args: &[&str]| String::from_utf8_lossy(&feluda(args).stdout).into_owned();
+
+    let text = stdout(&["--sbom-input", &path, "--project-license", "MIT"]);
+    assert!(text.contains("GPL-2.0-or-later"), "{text}");
+    assert!(text.contains("Apache-2.0"), "{text}");
+    assert!(!text.contains("GPL (>= 2)"), "{text}");
+    assert!(!text.contains("Apache License, Version 2.0"), "{text}");
+
+    let yaml = stdout(&["--sbom-input", &path, "--yaml"]);
+    assert!(yaml.contains("license: GPL-2.0-or-later\n"), "{yaml}");
+    assert!(yaml.contains("stated_license: GPL (>= 2)\n"), "{yaml}");
+
+    let gist = stdout(&["--sbom-input", &path, "--gist"]);
+    assert!(gist.contains("Restrictive dependencies"), "{gist}");
+    assert!(gist.contains("4"), "{gist}");
+
+    let ci = stdout(&["--sbom-input", &path, "--ci-format", "github"]);
+    assert!(
+        ci.contains("'by-constraint@1.0.0' has restrictive license: GPL-2.0-or-later"),
+        "{ci}"
+    );
+    assert!(
+        ci.contains("'by-title@1.0.0' has restrictive license: GPL-3.0"),
+        "{ci}"
+    );
+}
+
+#[test]
+fn enriching_a_document_leaves_the_wording_it_stated() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = worded_cyclonedx(temp.path());
+    let enriched = temp.path().join("enriched.cdx.json");
+
+    let output = feluda(&[
+        "--sbom-input",
+        &path,
+        "--sbom-enriched",
+        enriched.to_str().unwrap(),
+        "--json",
+    ]);
+    assert!(output.status.success());
+
+    // The report reads the wording as an id. The document is the author's, and only the licenses
+    // feluda resolved are written into it, so what it stated comes back unchanged.
+    let written: Value = serde_json::from_str(&fs::read_to_string(&enriched).unwrap()).unwrap();
+    for (component, (_, license)) in written["components"].as_array().unwrap().iter().zip(WORDED) {
+        assert_eq!(component["licenses"][0]["license"]["name"], *license);
+    }
+}

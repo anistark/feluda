@@ -2,8 +2,6 @@ use rayon::prelude::*;
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
-use std::fs::File;
-use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -121,7 +119,11 @@ fn parse_marker_components(marker_str: &str) -> Vec<MarkerComponent> {
 }
 
 /// Analyze the licenses of Python dependencies with transitive resolution
-pub fn analyze_python_licenses(package_file_path: &str, config: &FeludaConfig) -> Vec<LicenseInfo> {
+pub fn analyze_python_licenses(
+    package_file_path: &str,
+    config: &FeludaConfig,
+    no_local: bool,
+) -> Vec<LicenseInfo> {
     let mut licenses = Vec::new();
     log(
         LogLevel::Info,
@@ -148,6 +150,7 @@ pub fn analyze_python_licenses(package_file_path: &str, config: &FeludaConfig) -
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_else(|| PathBuf::from("."));
+        crate::unreadable::check(&project_root.join("uv.lock"));
         let attribution = build_uv_workspace_attribution(&project_root, package_file_path);
         if !attribution.is_empty() {
             log(
@@ -180,6 +183,7 @@ pub fn analyze_python_licenses(package_file_path: &str, config: &FeludaConfig) -
                             if !member_pyproject.exists() {
                                 continue;
                             }
+                            crate::unreadable::check(&member_pyproject);
                             if let Ok(c) = fs::read_to_string(&member_pyproject) {
                                 if let Ok(member_toml) = toml::from_str::<TomlValue>(&c) {
                                     let extra = extract_pep508_deps_from_toml(&member_toml);
@@ -231,14 +235,18 @@ pub fn analyze_python_licenses(package_file_path: &str, config: &FeludaConfig) -
                             LogLevel::Info,
                             &format!("Using max dependency depth: {max_depth}"),
                         );
-                        let all_deps =
-                            resolve_python_dependencies(&direct_deps, package_file_path, max_depth);
+                        let all_deps = resolve_python_dependencies(
+                            Some(direct_deps),
+                            package_file_path,
+                            max_depth,
+                        );
 
                         licenses.extend(lookup_python_licenses(
                             all_deps,
                             &attribution,
                             &known_licenses,
                             config,
+                            no_local,
                         ));
                     }
                 }
@@ -253,69 +261,15 @@ pub fn analyze_python_licenses(package_file_path: &str, config: &FeludaConfig) -
     } else {
         log(LogLevel::Info, "Processing requirements.txt format");
 
-        match File::open(package_file_path) {
-            Ok(file) => {
-                let reader = BufReader::new(file);
-                let mut direct_deps = Vec::new();
-
-                // Direct dependencies
-                for line_result in reader.lines() {
-                    match line_result {
-                        Ok(line) => {
-                            let line = line.trim();
-                            if line.is_empty() || line.starts_with('#') {
-                                continue;
-                            }
-
-                            // Parse requirement line (supporting various formats)
-                            if let Some((name, version)) = parse_requirement_line(line) {
-                                direct_deps.push((name, version));
-                            } else {
-                                log(LogLevel::Warn, &format!("Invalid requirement line: {line}"));
-                            }
-                        }
-                        Err(err) => {
-                            log_error("Failed to read line from requirements.txt", &err);
-                        }
-                    }
-                }
-
-                log(
-                    LogLevel::Info,
-                    &format!(
-                        "Found {} direct requirements in requirements.txt",
-                        direct_deps.len()
-                    ),
-                );
-
-                // Try to resolve all dependencies (direct + transitive)
-                let max_depth = config.dependencies.max_depth;
-                log(
-                    LogLevel::Info,
-                    &format!("Using max dependency depth: {max_depth}"),
-                );
-                let all_deps =
-                    resolve_python_dependencies(&direct_deps, package_file_path, max_depth);
-
-                licenses.extend(lookup_python_licenses(
-                    all_deps,
-                    &HashMap::new(),
-                    &known_licenses,
-                    config,
-                ));
-
-                log(
-                    LogLevel::Info,
-                    &format!(
-                        "Processed {} total dependencies (including transitive)",
-                        licenses.len()
-                    ),
-                );
-            }
-            Err(err) => {
-                log_error("Failed to open requirements.txt file", &err);
-            }
-        }
+        let all_deps =
+            resolve_python_dependencies(None, package_file_path, config.dependencies.max_depth);
+        licenses.extend(lookup_python_licenses(
+            all_deps,
+            &HashMap::new(),
+            &known_licenses,
+            config,
+            no_local,
+        ));
     }
 
     log(
@@ -332,9 +286,14 @@ fn lookup_python_licenses(
     attribution: &HashMap<String, BTreeSet<String>>,
     known_licenses: &HashMap<String, License>,
     config: &FeludaConfig,
+    no_local: bool,
 ) -> Vec<LicenseInfo> {
     // Listed once for the whole list: each listing spawns `python3` and `python`.
-    let site_packages = get_python_site_packages_paths();
+    let site_packages = if no_local {
+        Vec::new()
+    } else {
+        get_python_site_packages_paths()
+    };
 
     crate::languages::with_lookup_pool(config, || {
         deps.into_par_iter()
@@ -376,6 +335,7 @@ fn lookup_python_licenses(
                     ecosystem: Ecosystem::Pypi,
                     sub_project,
                     qualifiers: Default::default(),
+                    stated_license: None,
                 }
             })
             .collect()
@@ -383,8 +343,13 @@ fn lookup_python_licenses(
 }
 
 /// Fetch the license for a Python dependency, trying local sources first, then PyPI
-pub fn fetch_license_for_python_dependency(name: &str, version: &str) -> String {
-    fetch_license_for_python_package(&get_python_site_packages_paths(), name, version)
+pub fn fetch_license_for_python_dependency(name: &str, version: &str, no_local: bool) -> String {
+    let site_packages = if no_local {
+        Vec::new()
+    } else {
+        get_python_site_packages_paths()
+    };
+    fetch_license_for_python_package(&site_packages, name, version)
 }
 
 /// [`fetch_license_for_python_dependency`] against site-packages directories the caller already
@@ -607,15 +572,196 @@ fn license_from_pypi_info(info: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
+/// Traverse local pip includes even when uv resolved the dependencies. A lockfile
+/// can still resolve after an included file has been damaged.
+fn read_requirements(root: &Path, compiled: bool) -> Vec<(String, String)> {
+    let mut deps = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    let mut seen = HashSet::new();
+    while let Some(path) = pending.pop() {
+        // Resolve aliases for cycle detection only. Includes are relative to the
+        // path used to open this file, which may itself be a symlink.
+        if !seen.insert(path.canonicalize().unwrap_or_else(|_| path.clone())) {
+            continue;
+        }
+
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            // uv pip compile can expand variables and unescape include paths.
+            // A literal lookup may therefore fail after a successful compile.
+            Err(err) if compiled && err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                crate::unreadable::record(&path, err);
+                continue;
+            }
+        };
+        let text = match String::from_utf8(bytes) {
+            Ok(text) => text,
+            Err(_) if compiled => continue,
+            Err(err) => {
+                crate::unreadable::record(&path, err.utf8_error());
+                // Keep readable lines around non-UTF-8 comments, but don't
+                // interpret UTF-16 bytes as package names.
+                if err.as_bytes().contains(&0) {
+                    continue;
+                }
+                String::from_utf8_lossy(err.as_bytes()).into_owned()
+            }
+        };
+        if let Err(reason) = crate::unreadable::validate(&path, &text) {
+            crate::unreadable::record(&path, reason);
+            continue;
+        }
+
+        for line in logical_requirement_lines(text.trim_start_matches('\u{feff}')) {
+            let line = line.trim();
+            if let Some(include) = requirement_include(line) {
+                if !include.contains("://") {
+                    pending.push(path.with_file_name(include));
+                } else if !compiled {
+                    crate::unreadable::record(
+                        &path,
+                        "could not resolve remote requirements include",
+                    );
+                }
+            } else if let Some(dep) = parse_requirement_line(line) {
+                deps.push(dep);
+            }
+        }
+    }
+    deps
+}
+
+/// Join backslash-continued physical lines according to pip's requirements format,
+/// without joining comment-only lines onto the next line.
+fn logical_requirement_lines(text: &str) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    let mut continuing = false;
+
+    for raw in text.lines() {
+        let raw = raw.strip_suffix('\r').unwrap_or(raw);
+        if continuing {
+            if raw.trim_start().starts_with('#') {
+                lines.push(std::mem::take(&mut current));
+                continuing = false;
+            } else if let Some(prefix) = raw.strip_suffix('\\') {
+                current.push_str(prefix);
+            } else {
+                current.push_str(raw);
+                lines.push(std::mem::take(&mut current));
+                continuing = false;
+            }
+        } else if !raw.trim_start().starts_with('#') {
+            if let Some(prefix) = raw.strip_suffix('\\') {
+                current.push_str(prefix);
+                continuing = true;
+            } else {
+                lines.push(raw.to_string());
+            }
+        } else {
+            lines.push(raw.to_string());
+        }
+    }
+
+    if continuing && !current.is_empty() {
+        lines.push(current);
+    }
+
+    lines
+}
+
+/// Strip a pip requirements comment: `#` begins a comment only at the start of a line
+/// or immediately after whitespace, keeping URL fragments like `#sha256=...`.
+fn strip_requirement_comment(line: &str) -> &str {
+    for (i, _) in line.match_indices('#') {
+        if i == 0 || line[..i].ends_with(char::is_whitespace) {
+            return line[..i].trim_end();
+        }
+    }
+    line.trim_end()
+}
+
+/// Strip per-requirement pip options (such as `--hash=...`) outside quoted marker values.
+fn strip_requirement_options(line: &str) -> &str {
+    let mut in_quote: Option<char> = None;
+    let mut prev_whitespace = false;
+    for (i, ch) in line.char_indices() {
+        match in_quote {
+            Some(q) if ch == q => in_quote = None,
+            Some(_) => {}
+            None if ch == '\'' || ch == '"' => in_quote = Some(ch),
+            None if ch == '-' && prev_whitespace => return line[..i].trim_end(),
+            None => {}
+        }
+        prev_whitespace = ch.is_whitespace();
+    }
+    line.trim_end()
+}
+
+fn requirement_include(line: &str) -> Option<&str> {
+    let value = line.strip_prefix("-r").or_else(|| {
+        let rest = line.strip_prefix("--requirement")?;
+        rest.strip_prefix('=')
+            .or_else(|| rest.strip_prefix(char::is_whitespace))
+    })?;
+    let value = strip_requirement_comment(value);
+    let path = value.trim().trim_matches(['\'', '"']);
+    (!path.is_empty()).then_some(path)
+}
+
+/// Version reported for the specifier part of a requirement. An exact pin wins,
+/// then the lower bound, then any other bound. A range therefore reports the
+/// same version in either order (`>=1.0,<2` and `<2,>=1.0` both give `1.0`).
+/// Specifiers that name no version (`!=1.0`, a direct URL) give `latest`.
+fn requirement_version(spec: &str) -> String {
+    let mut bounds: Vec<(&str, String)> = Vec::new();
+    for clause in spec.split(',') {
+        let clause = clause.trim().trim_matches(['(', ')']).trim();
+        for op in ["===", "==", ">=", "<=", "!=", "~=", ">", "<"] {
+            if let Some(version) = clause.strip_prefix(op) {
+                let version = version
+                    .trim()
+                    .trim_matches('"')
+                    .trim_matches('\'')
+                    .replace(['^', '~'], "");
+                if !version.is_empty() {
+                    bounds.push((op, version));
+                }
+                break;
+            }
+        }
+    }
+
+    for op in ["===", "==", ">=", ">", "~=", "<=", "<"] {
+        if let Some((_, version)) = bounds.iter().find(|(found, _)| *found == op) {
+            return version.clone();
+        }
+    }
+
+    "latest".to_string()
+}
+
 /// Parse a requirement line from requirements.txt supporting various formats
-/// Handles requirements.txt format with optional environment markers
+/// Handles requirements.txt format with optional environment markers, inline comments,
+/// extras, hashes/per-requirement options, and trailing line continuations.
 /// Examples:
 /// - "requests==2.31.0"
 /// - "flask>=2.0.0"
 /// - "django; python_version >= '3.8'"
 /// - "numpy>=1.20.0; sys_platform == 'linux'"
 fn parse_requirement_line(line: &str) -> Option<(String, String)> {
-    let line = line.trim();
+    let line = strip_requirement_comment(line.trim());
+    let line = line.strip_suffix('\\').unwrap_or(line).trim();
+
+    if line.is_empty() || line.starts_with('-') {
+        return None;
+    }
+
+    let line = strip_requirement_options(line);
+    if line.is_empty() {
+        return None;
+    }
 
     // Extract marker if present
     let (base_req, marker) = if let Some((base, marker_str)) = line.split_once(';') {
@@ -632,32 +778,36 @@ fn parse_requirement_line(line: &str) -> Option<(String, String)> {
         );
     }
 
-    // Handle various requirement formats on the base requirement
-    if let Some((name, version)) = base_req
-        .split_once("==")
-        .or_else(|| base_req.split_once(">="))
-        .or_else(|| base_req.split_once(">"))
-        .or_else(|| base_req.split_once("~="))
-        .or_else(|| base_req.split_once("<="))
-        .or_else(|| base_req.split_once("<"))
-    {
-        let name = name.trim();
-        let version = version
-            .trim()
-            .trim_matches('"')
-            .trim_matches('\'')
-            .replace("^", "")
-            .replace("~", "");
-        Some((name.to_string(), version))
-    } else {
-        // Package name without version (with or without marker)
-        Some((base_req.to_string(), "latest".to_string()))
+    // A package name can only hold letters, digits, `.`, `-` and `_`, so read
+    // it first; everything after it is the version specifier.
+    let name_end = base_req
+        .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')))
+        .unwrap_or(base_req.len());
+    let name = &base_req[..name_end];
+    let mut rest = base_req[name_end..].trim_start();
+    // Skip extras such as the `[security]` in `requests[security]>=2.0`.
+    if rest.starts_with('[') {
+        if let Some(end) = rest.find(']') {
+            rest = rest[end + 1..].trim_start();
+        }
     }
+
+    // A URL or a path (`git+https://...`, `../pkg`, `/opt/pkg.whl`) isn't a name
+    // with a specifier. Keep it whole so its license lookup still reports Unknown.
+    if !rest.is_empty() && !rest.starts_with(['=', '<', '>', '!', '~', '@', '(', '#']) {
+        return Some((base_req.to_string(), "latest".to_string()));
+    }
+
+    if name.is_empty() {
+        return None;
+    }
+
+    Some((name.to_string(), requirement_version(rest)))
 }
 
 /// Resolve all Python dependencies (direct + transitive) with configurable depth
 fn resolve_python_dependencies(
-    direct_deps: &[(String, String)],
+    project_deps: Option<Vec<(String, String)>>,
     package_file_path: &str,
     max_depth: u32,
 ) -> Vec<(String, String)> {
@@ -666,19 +816,19 @@ fn resolve_python_dependencies(
         &format!("Resolving Python dependencies (including transitive up to depth {max_depth})"),
     );
 
-    // First, try using uv for complete dependency resolution
-    if let Ok(uv_deps) = resolve_with_uv(package_file_path, max_depth) {
-        if !uv_deps.is_empty() {
-            log(
-                LogLevel::Info,
-                &format!(
-                    "Resolved {} dependencies using uv (depth {})",
-                    uv_deps.len(),
-                    max_depth
-                ),
-            );
-            return uv_deps;
-        }
+    let (uv_deps, compiled) = resolve_with_uv(package_file_path, max_depth).unwrap_or_default();
+    let path = Path::new(package_file_path);
+    let direct_deps = project_deps.unwrap_or_else(|| read_requirements(path, compiled));
+    if !uv_deps.is_empty() || (compiled && path.ends_with("requirements.txt")) {
+        log(
+            LogLevel::Info,
+            &format!(
+                "Resolved {} dependencies using uv (depth {})",
+                uv_deps.len(),
+                max_depth
+            ),
+        );
+        return uv_deps;
     }
 
     // Fallback to PyPI-based transitive resolution
@@ -686,14 +836,14 @@ fn resolve_python_dependencies(
         LogLevel::Info,
         "Falling back to PyPI-based transitive dependency resolution",
     );
-    resolve_with_pypi(direct_deps, max_depth)
+    resolve_with_pypi(&direct_deps, max_depth)
 }
 
-/// Try to resolve dependencies using uv tool with depth limit
+/// Resolve with uv, indicating whether it compiled the input file or used `uv.lock`.
 fn resolve_with_uv(
     package_file_path: &str,
     max_depth: u32,
-) -> Result<Vec<(String, String)>, String> {
+) -> Result<(Vec<(String, String)>, bool), String> {
     let project_dir = Path::new(package_file_path)
         .parent()
         .ok_or("Cannot determine project directory")?;
@@ -719,7 +869,7 @@ fn resolve_with_uv(
                         LogLevel::Info,
                         &format!("Resolved {} dependencies from uv.lock", deps.len()),
                     );
-                    return Ok(deps);
+                    return Ok((deps, false));
                 }
             }
         }
@@ -751,7 +901,7 @@ fn resolve_with_uv(
                     deps.len()
                 ),
             );
-            return Ok(deps);
+            return Ok((deps, true));
         }
     }
 
@@ -803,13 +953,8 @@ fn parse_uv_lock(lock_file: &Path, max_depth: u32) -> Result<Vec<(String, String
 fn parse_pip_compile_output(output: &str) -> Vec<(String, String)> {
     let mut deps = Vec::new();
 
-    for line in output.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-
-        if let Some((name, version)) = parse_requirement_line(line) {
+    for line in logical_requirement_lines(output) {
+        if let Some((name, version)) = parse_requirement_line(&line) {
             deps.push((name, version));
         }
     }
@@ -1277,7 +1422,7 @@ mod tests {
         .unwrap();
 
         let config = FeludaConfig::default();
-        let result = analyze_python_licenses(pyproject_toml_path.to_str().unwrap(), &config);
+        let result = analyze_python_licenses(pyproject_toml_path.to_str().unwrap(), &config, false);
         assert!(!result.is_empty());
         assert!(result.iter().any(|info| info.name == "requests"));
         assert!(result.iter().any(|info| info.name == "flask"));
@@ -1291,7 +1436,7 @@ mod tests {
         std::fs::write(&requirements_path, "").unwrap();
 
         let config = FeludaConfig::default();
-        let result = analyze_python_licenses(requirements_path.to_str().unwrap(), &config);
+        let result = analyze_python_licenses(requirements_path.to_str().unwrap(), &config, false);
         assert!(result.is_empty());
     }
 
@@ -1303,7 +1448,7 @@ mod tests {
         std::fs::write(&requirements_path, "# This is a comment\n\n").unwrap();
 
         let config = FeludaConfig::default();
-        let result = analyze_python_licenses(requirements_path.to_str().unwrap(), &config);
+        let result = analyze_python_licenses(requirements_path.to_str().unwrap(), &config, false);
         assert!(result.is_empty());
     }
 
@@ -1319,7 +1464,7 @@ mod tests {
         .unwrap();
 
         let config = FeludaConfig::default();
-        let result = analyze_python_licenses(requirements_path.to_str().unwrap(), &config);
+        let result = analyze_python_licenses(requirements_path.to_str().unwrap(), &config, false);
         // Process packages without explicit versions using transitive resolution
         assert!(!result.is_empty());
         assert!(result.iter().any(|info| info.name == "requests"));
@@ -1330,8 +1475,11 @@ mod tests {
     #[test]
     fn test_fetch_license_for_python_dependency_error_handling() {
         // Test with a definitely non-existent package
-        let result =
-            fetch_license_for_python_dependency("definitely_nonexistent_package_12345", "1.0.0");
+        let result = fetch_license_for_python_dependency(
+            "definitely_nonexistent_package_12345",
+            "1.0.0",
+            false,
+        );
         assert!(result.contains("Unknown") || result.contains("nonexistent"));
     }
 
@@ -1349,6 +1497,163 @@ mod tests {
         assert_eq!(
             parse_requirement_line("django"),
             Some(("django".to_string(), "latest".to_string()))
+        );
+    }
+
+    #[test]
+    fn test_parse_requirement_line_strips_comments_extras_hashes_and_continuations() {
+        assert_eq!(
+            parse_requirement_line("unidecode  # why"),
+            Some(("unidecode".to_string(), "latest".to_string()))
+        );
+        assert_eq!(
+            parse_requirement_line("pyqt5[x]==5.15.10"),
+            Some(("pyqt5".to_string(), "5.15.10".to_string()))
+        );
+        assert_eq!(
+            parse_requirement_line("requests[security, socks]"),
+            Some(("requests".to_string(), "latest".to_string()))
+        );
+        assert_eq!(
+            parse_requirement_line("six==1.16.0  # why"),
+            Some(("six".to_string(), "1.16.0".to_string()))
+        );
+        assert_eq!(
+            parse_requirement_line("six==1.16.0  # not 1.15; see =="),
+            Some(("six".to_string(), "1.16.0".to_string()))
+        );
+        assert_eq!(
+            parse_requirement_line("six==1.16.0 --hash=sha256:8abb2f1d86890a2d"),
+            Some(("six".to_string(), "1.16.0".to_string()))
+        );
+        assert_eq!(
+            parse_requirement_line("six==1.16.0 \\"),
+            Some(("six".to_string(), "1.16.0".to_string()))
+        );
+        // `#` without leading whitespace is part of a URL fragment, not a comment.
+        assert_eq!(
+            parse_requirement_line("pkg @ https://example.com/a.whl#sha256=deadbeef"),
+            Some(("pkg".to_string(), "latest".to_string()))
+        );
+        assert_eq!(
+            parse_requirement_line("pkg @ https://example.com/a.whl#sha256=deadbeef  # pinned"),
+            Some(("pkg".to_string(), "latest".to_string()))
+        );
+    }
+
+    #[test]
+    fn test_parse_requirement_line_keeps_specifiers_out_of_the_name() {
+        let cases = [
+            ("unidecode!=1.0", "unidecode", "latest"),
+            ("unidecode<=1.3.8,>=1.0", "unidecode", "1.0"),
+            ("unidecode<2,>=1.0", "unidecode", "1.0"),
+            ("unidecode>=1.0,==1.3.*", "unidecode", "1.3.*"),
+            ("unidecode (>=1.0)", "unidecode", "1.0"),
+            (
+                "unidecode @ https://files.pythonhosted.org/packages/Unidecode-1.3.8-py3-none-any.whl",
+                "unidecode",
+                "latest",
+            ),
+            ("unidecode>=1.0,<2", "unidecode", "1.0"),
+            ("unidecode>=1.0,!=1.1", "unidecode", "1.0"),
+            ("unidecode===1.3.8", "unidecode", "1.3.8"),
+            ("onnxscript!=0.3.2", "onnxscript", "latest"),
+            ("requests[security]>=2.0", "requests", "2.0"),
+            (
+                "unidecode!=1.0; python_version >= '3.8'",
+                "unidecode",
+                "latest",
+            ),
+            (
+                "unidecode>=1.0; python_version >= '3.8'",
+                "unidecode",
+                "1.0",
+            ),
+            // A URL or a path is not a name with a specifier.
+            (
+                "git+https://github.com/psf/requests.git@main",
+                "git+https://github.com/psf/requests.git@main",
+                "latest",
+            ),
+            ("../mypkg", "../mypkg", "latest"),
+            ("file:///opt/mypkg", "file:///opt/mypkg", "latest"),
+            (
+                "/opt/dist/mypkg-1.0-py3-none-any.whl",
+                "/opt/dist/mypkg-1.0-py3-none-any.whl",
+                "latest",
+            ),
+            ("${INSTALL_ROOT}/mypkg-1.0-py3-none-any.whl", "${INSTALL_ROOT}/mypkg-1.0-py3-none-any.whl", "latest"),
+        ];
+        for (line, name, version) in cases {
+            assert_eq!(
+                parse_requirement_line(line),
+                Some((name.to_string(), version.to_string())),
+                "{line}"
+            );
+        }
+        // A bare specifier has no name and is still skipped.
+        assert_eq!(parse_requirement_line("==1.0"), None);
+    }
+
+    #[test]
+    fn test_parse_pip_compile_output_with_line_annotations_and_hashes() {
+        let uv_output = "\
+# This file was autogenerated by uv via the following command:
+#    uv pip compile requirements.in --generate-hashes --annotation-style=line
+unidecode==1.3.8 \\
+    --hash=sha256:aaaa \\
+    --hash=sha256:bbbb  # via -r requirements.in
+six==1.16.0  # via -r requirements.in; see ==
+pyqt5[x]==5.15.10 --hash=sha256:cccc
+";
+        assert_eq!(
+            parse_pip_compile_output(uv_output),
+            vec![
+                ("unidecode".to_string(), "1.3.8".to_string()),
+                ("six".to_string(), "1.16.0".to_string()),
+                ("pyqt5".to_string(), "5.15.10".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_read_requirements_handles_multiline_hashes_and_comments() {
+        let temp_dir = TempDir::new().unwrap();
+        let req_path = temp_dir.path().join("requirements.txt");
+        std::fs::write(
+            &req_path,
+            "\
+unidecode  # why
+pyqt5[x]==5.15.10
+six==1.16.0 \\
+    --hash=sha256:8abb2f1d86890a2d \\
+    --hash=sha256:1e61c37477a16264
+",
+        )
+        .unwrap();
+
+        assert_eq!(
+            read_requirements(&req_path, false),
+            vec![
+                ("unidecode".to_string(), "latest".to_string()),
+                ("pyqt5".to_string(), "5.15.10".to_string()),
+                ("six".to_string(), "1.16.0".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_read_requirements_comment_ending_in_backslash_ends_continuation() {
+        let temp_dir = TempDir::new().unwrap();
+        let req_path = temp_dir.path().join("requirements.txt");
+        std::fs::write(&req_path, "six==1.16.0 \\\n    # via foo \\\nunidecode\n").unwrap();
+
+        assert_eq!(
+            read_requirements(&req_path, false),
+            vec![
+                ("six".to_string(), "1.16.0".to_string()),
+                ("unidecode".to_string(), "latest".to_string()),
+            ]
         );
     }
 
@@ -1435,10 +1740,10 @@ mod tests {
         );
 
         // Test with multiple version constraints and markers
-        // Note: We keep the full version string when there are multiple constraints
+        // The lower bound is the version, in either order (#347)
         assert_eq!(
             parse_requirement_line("scipy>=1.7,<2.0; python_version >= '3.9'"),
-            Some(("scipy".to_string(), "1.7,<2.0".to_string()))
+            Some(("scipy".to_string(), "1.7".to_string()))
         );
     }
 

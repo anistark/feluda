@@ -13,7 +13,11 @@ use crate::licenses::{
 };
 use crate::purl::Ecosystem;
 
-pub fn analyze_r_licenses(package_file_path: &str, config: &FeludaConfig) -> Vec<LicenseInfo> {
+pub fn analyze_r_licenses(
+    package_file_path: &str,
+    config: &FeludaConfig,
+    no_local: bool,
+) -> Vec<LicenseInfo> {
     let mut licenses = Vec::new();
     log(
         LogLevel::Info,
@@ -35,7 +39,12 @@ pub fn analyze_r_licenses(package_file_path: &str, config: &FeludaConfig) -> Vec
     };
 
     if package_file_path.ends_with("renv.lock") {
-        licenses.extend(parse_renv_lock(package_file_path, &known_licenses, config));
+        licenses.extend(parse_renv_lock(
+            package_file_path,
+            &known_licenses,
+            config,
+            no_local,
+        ));
     } else if package_file_path.ends_with("DESCRIPTION") {
         let max_depth = config.dependencies.max_depth;
         licenses.extend(parse_description_file(
@@ -43,6 +52,7 @@ pub fn analyze_r_licenses(package_file_path: &str, config: &FeludaConfig) -> Vec
             max_depth,
             &known_licenses,
             config,
+            no_local,
         ));
     } else {
         log(
@@ -62,6 +72,7 @@ fn parse_renv_lock(
     lock_file_path: &str,
     known_licenses: &HashMap<String, License>,
     config: &FeludaConfig,
+    no_local: bool,
 ) -> Vec<LicenseInfo> {
     let mut licenses = Vec::new();
 
@@ -82,7 +93,7 @@ fn parse_renv_lock(
                             (name.clone(), version.to_string())
                         })
                         .collect();
-                    licenses = lookup_r_licenses(deps, known_licenses, config);
+                    licenses = lookup_r_licenses(deps, known_licenses, config, no_local);
                 } else {
                     log(LogLevel::Warn, "No 'Packages' section found in renv.lock");
                 }
@@ -104,6 +115,7 @@ fn parse_description_file(
     _max_depth: u32,
     known_licenses: &HashMap<String, License>,
     config: &FeludaConfig,
+    no_local: bool,
 ) -> Vec<LicenseInfo> {
     let mut licenses = Vec::new();
 
@@ -124,7 +136,7 @@ fn parse_description_file(
                 ),
             );
 
-            licenses = lookup_r_licenses(direct_deps, known_licenses, config);
+            licenses = lookup_r_licenses(direct_deps, known_licenses, config, no_local);
         }
         Err(err) => {
             log_error("Failed to read DESCRIPTION file", &err);
@@ -198,9 +210,14 @@ fn lookup_r_licenses(
     deps: Vec<(String, String)>,
     known_licenses: &HashMap<String, License>,
     config: &FeludaConfig,
+    no_local: bool,
 ) -> Vec<LicenseInfo> {
     // Listed once for the whole list: each listing spawns `Rscript`.
-    let libraries = r_library_paths();
+    let libraries = if no_local {
+        Vec::new()
+    } else {
+        r_library_paths()
+    };
 
     crate::languages::with_lookup_pool(config, || {
         deps.into_par_iter()
@@ -234,24 +251,33 @@ fn lookup_r_licenses(
                     ecosystem: Ecosystem::Cran,
                     sub_project: None,
                     qualifiers: Default::default(),
+                    stated_license: None,
                 }
             })
             .collect()
     })
 }
 
-pub fn fetch_license_for_r_dependency(name: &str, version: &str) -> String {
-    fetch_license_for_r_package(&r_library_paths(), name, version)
+pub fn fetch_license_for_r_dependency(name: &str, version: &str, no_local: bool) -> String {
+    let libraries = if no_local {
+        Vec::new()
+    } else {
+        r_library_paths()
+    };
+    fetch_license_for_r_package(&libraries, name, version)
 }
 
 /// [`fetch_license_for_r_dependency`] against library directories the caller already listed.
+///
+/// Checks installed local libraries first so offline runs and cached packages avoid network
+/// requests, falling back to R-universe when no local license file is found (or when `libraries`
+/// is empty under `--no-local`).
 fn fetch_license_for_r_package(libraries: &[PathBuf], name: &str, version: &str) -> String {
-    if let Some(license) = fetch_license_from_r_universe(name) {
+    if let Some(license) = fetch_from_local_r_library(libraries, name) {
         return license;
     }
 
-    // Local fallback: probe the installed package's bundled LICENSE/COPYING files.
-    if let Some(license) = fetch_from_local_r_library(libraries, name) {
+    if let Some(license) = fetch_license_from_r_universe(name) {
         return license;
     }
 
@@ -306,14 +332,78 @@ fn fetch_license_from_r_universe(name: &str) -> Option<String> {
     Some(license.to_string())
 }
 
-/// Probe installed R packages for a bundled license file.
+/// Probe installed R packages for their declared license.
 ///
 /// Installed packages live at `<lib>/<name>/`, where the library paths come from R's
 /// `.libPaths()` (via `Rscript`) plus the `R_LIBS_USER`/`R_LIBS`/`R_LIBS_SITE` env vars.
+/// Reads the `License` field from `<lib>/<name>/DESCRIPTION` first (matching R-universe),
+/// and falls back to bundled LICENSE/COPYING files only when that field is missing or is
+/// just a `file LICENSE` pointer.
 fn fetch_from_local_r_library(libraries: &[PathBuf], name: &str) -> Option<String> {
-    libraries
-        .iter()
-        .find_map(|lib| detect_license_in_dir(&lib.join(name)))
+    libraries.iter().find_map(|lib| {
+        let pkg_dir = lib.join(name);
+        if let Ok(content) = fs::read_to_string(pkg_dir.join("DESCRIPTION")) {
+            if let Some(license) = license_from_r_description(&content) {
+                return Some(license);
+            }
+        }
+        detect_license_in_dir(&pkg_dir)
+    })
+}
+
+/// Extract the `License` field from an installed R package's DCF `DESCRIPTION` file.
+///
+/// Returns `None` when the field is absent, empty, or only points to a license file
+/// (e.g. `file LICENSE`) without naming the license itself.
+fn license_from_r_description(content: &str) -> Option<String> {
+    let mut current_field = String::new();
+    let mut current_value = String::new();
+    let mut found: Option<String> = None;
+
+    for line in content.lines() {
+        if line.starts_with(' ') || line.starts_with('\t') {
+            if !current_field.is_empty() {
+                current_value.push(' ');
+                current_value.push_str(line.trim());
+            }
+        } else if let Some((field, value)) = line.split_once(':') {
+            if current_field.eq_ignore_ascii_case("license") {
+                found = Some(std::mem::take(&mut current_value));
+                break;
+            }
+            current_field = field.trim().to_string();
+            current_value = value.trim().to_string();
+        }
+    }
+
+    if found.is_none() && current_field.eq_ignore_ascii_case("license") {
+        found = Some(current_value);
+    }
+
+    let normalized = found?.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.is_empty() || is_file_only_r_license(&normalized) {
+        return None;
+    }
+    Some(normalized)
+}
+
+/// True when every component of an R `License` field is just a `file ...` pointer.
+fn is_file_only_r_license(value: &str) -> bool {
+    let mut saw_part = false;
+    for part in value.split(['|', '+']) {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        saw_part = true;
+        if !part
+            .get(..5)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file "))
+        {
+            return false;
+        }
+    }
+    saw_part
 }
 
 /// R library directories, from `.libPaths()` and the standard `R_LIBS*` env vars.
@@ -420,6 +510,89 @@ Suggests:
     }
 
     #[test]
+    fn test_fetch_from_local_r_library_prefers_description_over_license_file() {
+        let temp_dir = TempDir::new().unwrap();
+        let pkg_dir = temp_dir.path().join("bs4Dash");
+        fs::create_dir_all(&pkg_dir).unwrap();
+        fs::write(
+            pkg_dir.join("DESCRIPTION"),
+            "Package: bs4Dash\nVersion: 2.3.4\nLicense: GPL (>= 2) | file LICENSE\n",
+        )
+        .unwrap();
+        fs::write(pkg_dir.join("LICENSE"), "MIT License\n\nCopyright (c) 2024").unwrap();
+
+        let libraries = vec![temp_dir.path().to_path_buf()];
+        assert_eq!(
+            fetch_from_local_r_library(&libraries, "bs4Dash"),
+            Some("GPL (>= 2) | file LICENSE".to_string())
+        );
+
+        // When DESCRIPTION only points to `file LICENSE`, fall back to the LICENSE file.
+        let file_only_dir = temp_dir.path().join("customPkg");
+        fs::create_dir_all(&file_only_dir).unwrap();
+        fs::write(
+            file_only_dir.join("DESCRIPTION"),
+            "Package: customPkg\nVersion: 1.0.0\nLicense: file LICENSE\n",
+        )
+        .unwrap();
+        fs::write(
+            file_only_dir.join("LICENSE"),
+            "MIT License\n\nCopyright (c) 2024",
+        )
+        .unwrap();
+
+        assert_eq!(
+            fetch_from_local_r_library(&libraries, "customPkg"),
+            Some("MIT".to_string())
+        );
+    }
+
+    #[test]
+    fn test_fetch_license_for_r_package_prefers_local_library_over_r_universe() {
+        // `dplyr` exists on R-universe (MIT), so writing a distinct local license proves local
+        // files are checked before making any network request.
+        let temp_dir = TempDir::new().unwrap();
+        let pkg_dir = temp_dir.path().join("dplyr");
+        fs::create_dir_all(&pkg_dir).unwrap();
+        fs::write(
+            pkg_dir.join("LICENSE"),
+            "Apache License\nVersion 2.0, January 2004",
+        )
+        .unwrap();
+
+        let libraries = vec![temp_dir.path().to_path_buf()];
+        assert_eq!(
+            fetch_license_for_r_package(&libraries, "dplyr", "1.0.9"),
+            "Apache-2.0"
+        );
+    }
+
+    #[test]
+    fn test_fetch_license_for_r_dependency_no_local_skips_local_library() {
+        let pkg_name = "feludaNoLocalOnlyPkg";
+        let temp_dir = TempDir::new().unwrap();
+        let pkg_dir = temp_dir.path().join(pkg_name);
+        fs::create_dir_all(&pkg_dir).unwrap();
+        fs::write(pkg_dir.join("LICENSE"), "MIT License\n\nCopyright (c) 2024").unwrap();
+
+        temp_env::with_var(
+            "R_LIBS_USER",
+            Some(temp_dir.path().to_str().unwrap()),
+            || {
+                assert_eq!(
+                    fetch_license_for_r_package(&[temp_dir.path().to_path_buf()], pkg_name, "1.0"),
+                    "MIT"
+                );
+                let skipped = fetch_license_for_r_dependency(pkg_name, "1.0", true);
+                assert!(
+                    skipped.starts_with("Unknown license"),
+                    "expected --no-local to skip local R library, got: {skipped}"
+                );
+            },
+        );
+    }
+
+    #[test]
     fn test_parse_renv_lock() {
         let temp_dir = TempDir::new().unwrap();
         let lock_path = temp_dir.path().join("renv.lock");
@@ -449,7 +622,7 @@ Suggests:
 
         let known_licenses = HashMap::new();
         let config = FeludaConfig::default();
-        let result = parse_renv_lock(lock_path.to_str().unwrap(), &known_licenses, &config);
+        let result = parse_renv_lock(lock_path.to_str().unwrap(), &known_licenses, &config, false);
 
         assert_eq!(result.len(), 2);
         assert!(result.iter().any(|info| info.name == "dplyr"));
@@ -471,7 +644,7 @@ Imports:
         fs::write(&desc_path, desc_content).unwrap();
 
         let config = FeludaConfig::default();
-        let result = analyze_r_licenses(desc_path.to_str().unwrap(), &config);
+        let result = analyze_r_licenses(desc_path.to_str().unwrap(), &config, false);
 
         assert!(!result.is_empty());
         assert!(result.iter().any(|info| info.name == "dplyr"));
@@ -486,7 +659,7 @@ Imports:
         fs::write(&desc_path, "Package: testpkg\nVersion: 1.0.0\n").unwrap();
 
         let config = FeludaConfig::default();
-        let result = analyze_r_licenses(desc_path.to_str().unwrap(), &config);
+        let result = analyze_r_licenses(desc_path.to_str().unwrap(), &config, false);
         assert!(result.is_empty());
     }
 }

@@ -20,6 +20,7 @@ mod self_update;
 mod source_scan;
 mod spdx;
 mod table;
+mod unreadable;
 mod utils;
 mod vendor_scan;
 mod watch;
@@ -191,10 +192,7 @@ fn run() -> FeludaResult<()> {
                 path,
                 language,
                 project_license,
-            } => {
-                handle_generate_command(path, language, project_license);
-                Ok(())
-            }
+            } => handle_generate_command(path, language, project_license),
             Commands::Sbom {
                 path,
                 filesystem,
@@ -541,6 +539,10 @@ fn analyze_dependencies(config: &CheckConfig) -> FeludaResult<(Vec<LicenseInfo>,
         analyzed_data.extend(vendored_findings);
     }
 
+    // The dependencies were rewritten in `parse_root`. This covers what the two scans above added,
+    // and changes nothing in a finding that is already an SPDX expression.
+    licenses::normalize_findings(&mut analyzed_data, config.strict);
+
     // Last resort for anything still unresolved. The other two sources run this themselves, since
     // an ingested SBOM has to be enriched with the result and a cataloged filesystem is finished
     // by the time it returns.
@@ -790,9 +792,17 @@ fn report_analysis(
 fn handle_check_command(config: CheckConfig) -> FeludaResult<()> {
     let (mut analyzed_data, project_license) = analyze_dependencies(&config)?;
 
+    // A file that could not be read may declare anything, so a gated run fails on it even when
+    // everything that was read is fine.
+    let complete = if config.fail_on_restrictive || config.fail_on_incompatible {
+        unreadable::ensure_none()
+    } else {
+        Ok(())
+    };
+
     if analyzed_data.is_empty() {
         log(LogLevel::Warn, "No dependencies found to analyze. Exiting.");
-        return Ok(());
+        return complete;
     }
 
     annotate_compatibility(&mut analyzed_data, &project_license, config.strict);
@@ -815,6 +825,7 @@ fn handle_check_command(config: CheckConfig) -> FeludaResult<()> {
         }
     }
 
+    complete?;
     log(LogLevel::Info, "Feluda completed successfully");
 
     Ok(())

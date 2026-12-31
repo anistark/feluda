@@ -337,15 +337,15 @@ fn a_free_form_license_is_an_spdx_license_ref() {
 
 #[test]
 fn a_license_title_with_commas_survives_into_both_formats() {
-    // Maven Central's titles have commas, which no SPDX expression allows. The title is still
-    // the license, so it must not come out as NOASSERTION.
-    let title = "The Apache Software License, Version 2.0";
+    // Registry titles have commas, which no SPDX expression allows. A title no SPDX id names is
+    // still the license, so it must not come out as NOASSERTION.
+    let title = "Acme Shared Source License, Version 2.0";
     let temp = tempfile::tempdir().expect("failed to create temp dir");
     node_project(&temp.path().join("app"), title);
 
     let spdx_output = temp.path().join("app.spdx.json");
     let spdx = generate_in(temp.path(), &["sbom", "spdx"], &spdx_output);
-    let license_ref = "LicenseRef-feluda-The-Apache-Software-License-Version-2.0";
+    let license_ref = "LicenseRef-feluda-Acme-Shared-Source-License-Version-2.0";
     assert_eq!(spdx["packages"][0]["licenseDeclared"], license_ref);
     assert_eq!(
         spdx["hasExtractedLicensingInfos"][0]["extractedText"],
@@ -360,4 +360,34 @@ fn a_license_title_with_commas_survives_into_both_formats() {
         title
     );
     assert_validates_as_current(&cdx_output);
+}
+
+#[test]
+fn registry_wording_for_a_listed_license_is_written_as_its_id() {
+    // What Maven and CRAN state in words is written as the SPDX id those words name, not as a
+    // `LicenseRef-` or a CycloneDX `name` (#295).
+    for (wording, id) in [
+        ("The Apache Software License, Version 2.0", "Apache-2.0"),
+        ("GPL (>= 2)", "GPL-2.0-or-later"),
+        ("MIT + file LICENSE", "MIT"),
+    ] {
+        let temp = tempfile::tempdir().expect("failed to create temp dir");
+        node_project(&temp.path().join("app"), wording);
+
+        let spdx_output = temp.path().join("app.spdx.json");
+        let spdx = generate_in(temp.path(), &["sbom", "spdx"], &spdx_output);
+        assert_eq!(spdx["packages"][0]["licenseDeclared"], id, "{wording}");
+        assert!(
+            spdx.get("hasExtractedLicensingInfos").is_none(),
+            "{wording}: {spdx:#}"
+        );
+        assert_validates_as_current(&spdx_output);
+
+        let cdx_output = temp.path().join("app.cdx.json");
+        let cdx = generate_in(temp.path(), &["sbom", "cyclonedx"], &cdx_output);
+        let license = &cdx["components"][0]["licenses"][0]["license"];
+        assert_eq!(license["id"], id, "{wording}");
+        assert!(license.get("name").is_none(), "{wording}: {license:#}");
+        assert_validates_as_current(&cdx_output);
+    }
 }

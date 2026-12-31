@@ -126,13 +126,16 @@ pub struct OsiLicenseInfo {
 /// computed from the ecosystem, name and version so it can never drift out of step with them.
 #[derive(Debug, Clone)]
 pub struct LicenseInfo {
-    pub name: String,                        // The name of the software or library
-    pub version: String,                     // The version of the software or library
+    pub name: String,            // The name of the software or library
+    pub version: String,         // The version of the software or library
     pub license: Option<String>, // An optional field that contains the license type (e.g., MIT, Apache 2.0)
-    pub is_restrictive: bool,    // A boolean indicating whether the license is restrictive or not
+    /// The registry's own wording ("Apache License, Version 2.0"), kept when `license` was rewritten
+    /// from it to an SPDX expression by `normalize_findings`. `None` when nothing was rewritten.
+    pub stated_license: Option<String>,
+    pub is_restrictive: bool, // A boolean indicating whether the license is restrictive or not
     pub compatibility: LicenseCompatibility, // Compatibility with project license
-    pub osi_status: OsiStatus,   // OSI approval status
-    pub ecosystem: Ecosystem,    // The packaging ecosystem the package was resolved from
+    pub osi_status: OsiStatus, // OSI approval status
+    pub ecosystem: Ecosystem, // The packaging ecosystem the package was resolved from
     pub sub_project: Option<String>, // Workspace member that brought in this dependency (None for non-monorepos)
     pub qualifiers: Qualifiers, // PURL qualifiers (arch, distro, ...): written out, never compared
 }
@@ -149,11 +152,17 @@ impl Serialize for LicenseInfo {
         if self.sub_project.is_some() {
             len += 1;
         }
+        if self.stated_license.is_some() {
+            len += 1;
+        }
 
         let mut state = serializer.serialize_struct("LicenseInfo", len)?;
         state.serialize_field("name", &self.name)?;
         state.serialize_field("version", &self.version)?;
         state.serialize_field("license", &self.license)?;
+        if let Some(ref stated_license) = self.stated_license {
+            state.serialize_field("stated_license", stated_license)?;
+        }
         state.serialize_field("is_restrictive", &self.is_restrictive)?;
         state.serialize_field("compatibility", &self.compatibility)?;
         state.serialize_field("osi_status", &self.osi_status)?;
@@ -664,6 +673,14 @@ fn get_osi_status_single(license_id: &str) -> OsiStatus {
         return *status;
     }
 
+    // The table lists a license once, under its bare id or under the `-only` one.
+    let base = spdx::base_id(&normalized_id);
+    for key in [base.to_string(), format!("{base}-only")] {
+        if let Some(status) = osi_licenses.get(&key) {
+            return *status;
+        }
+    }
+
     if let Some(status) = osi_licenses.get(license_id) {
         return *status;
     }
@@ -704,17 +721,17 @@ fn is_single_license_restrictive(
         return declared;
     }
 
+    // "GNU Lesser General Public License" names no version, so it has no id and stays as the
+    // registry wrote it. Every version is copyleft all the same, so it is classified as its family.
+    let stated = license_str;
+    let license_str = spdx::unversioned_gnu_license(stated).unwrap_or(stated);
+
     // Registry keys are bare ids (`GPL-2.0`), so strip an SPDX `-only`/`-or-later`/`+`
     // modifier before the fallback lookup — suffixed ids must classify like their base
     // license (`GPL-2.0-or-later` is exactly as copyleft as `GPL-2.0`).
-    let registry_entry = known_licenses.get(license_str).or_else(|| {
-        known_licenses.get(
-            license_str
-                .trim_end_matches('+')
-                .trim_end_matches("-only")
-                .trim_end_matches("-or-later"),
-        )
-    });
+    let registry_entry = known_licenses
+        .get(license_str)
+        .or_else(|| known_licenses.get(spdx::base_id(license_str)));
     if let Some(license_data) = registry_entry {
         // Match against GitHub/choosealicense.com's own `conditions` vocabulary. These keys must
         // be spelled exactly as the API emits them — the correct key is `disclose-source`, NOT
@@ -737,7 +754,7 @@ fn is_single_license_restrictive(
         .licenses
         .restrictive
         .iter()
-        .any(|r| license_str.contains(r.as_str()));
+        .any(|r| license_str.contains(r.as_str()) || stated.contains(r.as_str()));
 
     if !is_restrictive && strict && license_str.contains("Unknown") {
         return true;
@@ -783,7 +800,27 @@ pub fn is_license_restrictive(
             &known_licenses.keys().collect::<Vec<_>>(),
         );
 
-        if spdx::is_compound(license_str) {
+        // `GPL-3 | file LICENSE` has no id, and the file can't be read from here, so the entry is
+        // classified by the license it names. A definition for the whole text still wins.
+        let named = spdx::named_beside_license_file(license_str)
+            .filter(|_| custom_license_restrictiveness(license_str, &config).is_none());
+        if let Some(named) = named {
+            let restrictive = spdx::expression_is_restrictive(&spdx::parse(&named), &|id| {
+                is_single_license_restrictive(id, known_licenses, &config, strict)
+            });
+            if restrictive {
+                log(
+                    LogLevel::Warn,
+                    &format!("License {license_str} is restrictive, it names {named}"),
+                );
+                return true;
+            }
+        }
+
+        // A parenthesis makes a title look compound: "GNU Library or Lesser General Public
+        // License (LGPL)" is one license, and is classified whole.
+        let one_title = spdx::unversioned_gnu_license(license_str).is_some();
+        if spdx::is_compound(license_str) && !one_title {
             let expr = spdx::parse(license_str);
             let result = spdx::expression_is_restrictive(&expr, &|id| {
                 is_single_license_restrictive(id, known_licenses, &config, strict)
@@ -1077,8 +1114,8 @@ fn is_single_license_compatible(
     // checking the dependency against either half. Deliberate for now: choosing between the halves
     // for a whole project is a policy decision, and answering it wrongly would be worse than saying
     // it is unknown. A compound *dependency* license is handled above, in `is_license_compatible`.
-    let norm_dep = normalize_license_id(dependency_license);
-    let norm_proj = normalize_license_id(project_license);
+    let norm_dep = table_key(dependency_license);
+    let norm_proj = table_key(project_license);
 
     match compatibility_matrix.get(&norm_proj) {
         Some(compatible_licenses) => {
@@ -1136,110 +1173,87 @@ pub fn is_license_compatible(
     result
 }
 
-/// Normalize license identifier to a standard format
+/// The SPDX expression a license string names, or the string itself when nothing can name it.
 ///
-/// `pub(crate)` because the Maven POM tier hands it a `<name>` written by the artifact's authors
-/// ("Apache License, Version 2.0", "EPL 2.0") rather than an SPDX id, and everything downstream —
-/// the registry lookup, the restrictive list, the CycloneDX writer — speaks ids.
+/// A thin wrapper over [`spdx::stated_to_expression`], which is where registry wording ("Apache
+/// License, Version 2.0", `GPL (>= 2)`) is read. Findings are rewritten once, in
+/// [`normalize_findings`]; this is for the strings that never become a finding, such as a project
+/// license typed as `--project-license "Apache 2.0"`.
 pub(crate) fn normalize_license_id(license_id: &str) -> String {
-    let mut trimmed = license_id.trim().to_uppercase();
+    spdx::stated_to_expression(license_id).unwrap_or_else(|| license_id.to_string())
+}
 
-    // LGPL-2.0 was called the "Library General Public License", so the fold below has to see the
-    // "L" the old name does not spell out.
-    if trimmed.contains("LIBRARY GENERAL PUBLIC LICENSE") || trimmed.contains("LIBRARY GPL") {
-        return if trimmed.contains("2.1") {
-            "LGPL-2.1".to_string()
-        } else {
-            "LGPL-2.0".to_string()
+/// The key a single license has in the tables keyed by bare id: the OSI table and the
+/// compatibility matrix. `GPL-2.0-or-later` and "GNU General Public License, version 2" are both
+/// `GPL-2.0` there.
+fn table_key(license_id: &str) -> String {
+    spdx::base_id(&normalize_license_id(license_id)).to_string()
+}
+
+/// Rewrite each finding's license from the registry's wording to the SPDX expression it names.
+///
+/// Maven, CRAN, PyPI and NuGet state many licenses in words, and a title matches nothing
+/// downstream: not the GitHub table, not the restrictive list, not the compatibility matrix, not
+/// the SPDX list an SBOM writer checks. Rewriting it here, once, where a scan source's findings are
+/// final, is what makes restrictiveness, OSI status, compatibility, the filters, every report
+/// format and the SBOM writers agree about one license (#295).
+///
+/// The wording is kept in `stated_license`. A finding whose license already is the expression is
+/// not touched, so running this twice changes nothing, and wording [`spdx::stated_to_expression`]
+/// cannot name with confidence stays as written. A name that a custom definition in `.feluda.toml`
+/// claims is the project's to classify and is left alone too.
+pub fn normalize_findings(findings: &mut [LicenseInfo], strict: bool) {
+    let config = config::load_config().unwrap_or_else(|e| {
+        log_error("Error loading configuration", &e);
+        config::FeludaConfig::default()
+    });
+    // Fetched on the first finding that needs reclassifying, which on many scans is none.
+    let mut known_licenses: Option<HashMap<String, License>> = None;
+
+    for info in findings.iter_mut() {
+        let Some(stated) = info.license.clone() else {
+            continue;
         };
-    }
-
-    // POM `<name>` fields spell the family out. Folding the spelled-out forms onto the abbreviation
-    // first lets the match below keep one arm per family instead of two.
-    for (prose, abbreviation) in [
-        ("LESSER GENERAL PUBLIC LICENSE", "LGPL"),
-        ("AFFERO GENERAL PUBLIC LICENSE", "AGPL"),
-        ("GENERAL PUBLIC LICENSE", "GPL"),
-        ("ECLIPSE PUBLIC LICENSE", "EPL"),
-        ("COMMON DEVELOPMENT AND DISTRIBUTION LICENSE", "CDDL"),
-        ("MOZILLA PUBLIC LICENSE", "MPL"),
-    ] {
-        trimmed = trimmed.replace(prose, abbreviation);
-    }
-
-    // Handle common variations and aliases
-    match trimmed.as_str() {
-        "MIT" | "MIT LICENSE" => "MIT".to_string(),
-        "ISC" | "ISC LICENSE" => "ISC".to_string(),
-        "0BSD" | "BSD-ZERO-CLAUSE" | "BSD ZERO CLAUSE" => "0BSD".to_string(),
-        "UNLICENSE" | "THE UNLICENSE" => "Unlicense".to_string(),
-        "WTFPL" | "DO WHAT THE FUCK YOU WANT TO PUBLIC LICENSE" => "WTFPL".to_string(),
-        "ZLIB" | "ZLIB LICENSE" => "Zlib".to_string(),
-        "CC0" | "CC0-1.0" | "CC0 1.0" | "CREATIVE COMMONS ZERO" => "CC0-1.0".to_string(),
-
-        id if id.contains("APACHE") && (id.contains("2.0") || id.contains("2")) => {
-            "Apache-2.0".to_string()
-        }
-
-        id if id.contains("AGPL") && id.contains("3") => "AGPL-3.0".to_string(),
-        id if id.contains("AFFERO") && id.contains("GPL") && id.contains("3") => {
-            "AGPL-3.0".to_string()
-        }
-
-        id if id.contains("GPL") && id.contains("3") && !id.contains("LGPL") => {
-            "GPL-3.0".to_string()
-        }
-        // `CDDL + GPLv2 with classpath exception` names two licences at once, and the GPL arm below
-        // would answer only the restrictive half: jakarta.*/javax.* artifacts then read as plain
-        // GPL-2.0 although their authors dual-licensed them.
-        id if id.contains("CDDL") && id.contains("GPL") => {
-            // The name usually carries no version — the javax artifacts write exactly this one and
-            // link to `oss.oracle.com/licenses/CDDL+GPL-1.1` — so 1.1 is the default and only an
-            // explicit "1.0" answers 1.0.
-            let cddl = if id.contains("1.0") {
-                "CDDL-1.0"
-            } else {
-                "CDDL-1.1"
-            };
-            format!("{cddl} OR GPL-2.0 WITH Classpath-exception-2.0")
-        }
-        // `GPL2 w/ CPE` and `GPLv2 with classpath exception`: the exception is part of the id. The
-        // `!LGPL` guard keeps `LGPL 2.1 with classpath exception` in its own family.
-        id if id.contains("GPL")
-            && !id.contains("LGPL")
-            && (id.contains("CPE") || id.contains("CLASSPATH")) =>
+        if is_unresolved_license(Some(&stated))
+            || config.licenses.custom.iter().any(|rule| rule.id == stated)
         {
-            "GPL-2.0 WITH Classpath-exception-2.0".to_string()
+            continue;
+        }
+        let Some(expression) = spdx::stated_to_expression(&stated) else {
+            continue;
+        };
+        if expression == stated {
+            continue;
         }
 
-        id if id.contains("GPL") && id.contains("2") && !id.contains("LGPL") => {
-            "GPL-2.0".to_string()
-        }
+        log(
+            LogLevel::Info,
+            &format!(
+                "License of {} read as {expression} (stated: {stated})",
+                info.name
+            ),
+        );
+        let known_licenses = known_licenses.get_or_insert_with(|| {
+            fetch_licenses_from_github().unwrap_or_else(|e| {
+                log(
+                    LogLevel::Error,
+                    &format!("Failed to fetch known licenses from GitHub: {e}"),
+                );
+                HashMap::new()
+            })
+        });
+        // An entry in the `restrictive` list may have been written against the wording.
+        let listed_by_wording = config
+            .licenses
+            .restrictive
+            .iter()
+            .any(|entry| stated.contains(entry.as_str()));
 
-        id if id.contains("LGPL") && id.contains("3") => "LGPL-3.0".to_string(),
-        id if id.contains("LGPL") && id.contains("2.1") => "LGPL-2.1".to_string(),
-        // LGPL-2.1 is the later "Lesser" name and has the arm above; anything else that says 2 is
-        // LGPL-2.0, the "Library" one.
-        id if id.contains("LGPL") && id.contains("2") => "LGPL-2.0".to_string(),
-
-        id if id.contains("MPL") && id.contains("2.0") => "MPL-2.0".to_string(),
-
-        id if id.contains("EPL") && id.contains("2") => "EPL-2.0".to_string(),
-        id if id.contains("EPL") && id.contains("1") => "EPL-1.0".to_string(),
-        // A bare CDDL name still defaults to 1.0: the versionless form that matters is the combined
-        // CDDL/GPL one above, which states 1.1, and changing this arm would move reports nobody asked
-        // about.
-        id if id.contains("CDDL") && id.contains("1.1") => "CDDL-1.1".to_string(),
-        id if id.contains("CDDL") => "CDDL-1.0".to_string(),
-
-        id if id.contains("BSD") && (id.contains("3") || id.contains("THREE")) => {
-            "BSD-3-Clause".to_string()
-        }
-        id if id.contains("BSD") && (id.contains("2") || id.contains("TWO")) => {
-            "BSD-2-Clause".to_string()
-        }
-
-        _ => license_id.to_string(),
+        info.osi_status = get_osi_status(&expression);
+        info.license = Some(expression);
+        info.is_restrictive =
+            listed_by_wording || is_license_restrictive(&info.license, known_licenses, strict);
+        info.stated_license = Some(stated);
     }
 }
 
@@ -1432,6 +1446,26 @@ static CANONICAL_BSD_3_NORMALIZED: LazyLock<String> =
 static CANONICAL_BSD_2_NORMALIZED: LazyLock<String> =
     LazyLock::new(|| normalize_license_body(CANONICAL_BSD_2_BODY));
 
+/// The bzip2-1.0.6 grant, from the opening line through the warranty disclaimer.
+const BZIP2_BODY: &str = "\
+Redistribution and use in source and binary forms, with or without modification, are permitted provided that the following conditions are met:
+1. Redistributions of source code must retain the above copyright notice, this list of conditions and the following disclaimer.
+2. The origin of this software must not be misrepresented; you must not claim that you wrote the original software. If you use this software in a product, an acknowledgment in the product documentation would be appreciated but is not required.
+3. Altered source versions must be plainly marked as such, and must not be misrepresented as being the original software.
+4. The name of the author may not be used to endorse or promote products derived from this software without specific prior written permission.
+THIS SOFTWARE IS PROVIDED BY THE AUTHOR ``AS IS'' AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.";
+
+/// The whole CFITSIO license file.
+const CFITSIO_TEXT: &str = "\
+Copyright (Unpublished--all rights reserved under the copyright laws of the United States), U.S. Government as represented by the Administrator of the National Aeronautics and Space Administration. No copyright is claimed in the United States under Title 17, U.S. Code.
+Permission to freely use, copy, modify, and distribute this software and its documentation without fee is hereby granted, provided that this copyright notice and disclaimer of warranty appears in all copies.
+DISCLAIMER:
+THE SOFTWARE IS PROVIDED 'AS IS' WITHOUT ANY WARRANTY OF ANY KIND, EITHER EXPRESSED, IMPLIED, OR STATUTORY, INCLUDING, BUT NOT LIMITED TO, ANY WARRANTY THAT THE SOFTWARE WILL CONFORM TO SPECIFICATIONS, ANY IMPLIED WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE, AND FREEDOM FROM INFRINGEMENT, AND ANY WARRANTY THAT THE DOCUMENTATION WILL CONFORM TO THE SOFTWARE, OR ANY WARRANTY THAT THE SOFTWARE WILL BE ERROR FREE. IN NO EVENT SHALL NASA BE LIABLE FOR ANY DAMAGES, INCLUDING, BUT NOT LIMITED TO, DIRECT, INDIRECT, SPECIAL OR CONSEQUENTIAL DAMAGES, ARISING OUT OF, RESULTING FROM, OR IN ANY WAY CONNECTED WITH THIS SOFTWARE, WHETHER OR NOT BASED UPON WARRANTY, CONTRACT, TORT , OR OTHERWISE, WHETHER OR NOT INJURY WAS SUSTAINED BY PERSONS OR PROPERTY OR OTHERWISE, AND WHETHER OR NOT LOSS WAS SUSTAINED FROM, OR AROSE OUT OF THE RESULTS OF, OR USE OF, THE SOFTWARE OR SERVICES PROVIDED HEREUNDER.";
+
+static BZIP2_NORMALIZED: LazyLock<String> = LazyLock::new(|| normalize_license_body(BZIP2_BODY));
+static CFITSIO_NORMALIZED: LazyLock<String> =
+    LazyLock::new(|| normalize_license_body(CFITSIO_TEXT));
+
 /// Strip a single leading list marker (`1.`, `2)`, `*`, `-`, `•`) from an already-trimmed
 /// line. The marker must be followed by whitespace (or end the line) so a token like `2.0`
 /// is left untouched.
@@ -1566,7 +1600,11 @@ fn match_canonical_bsd(content: &str) -> Option<&'static str> {
     }
 
     // 2. The body matches a canonical template.
-    let body = normalize_license_body(&lower[start..end]);
+    //    "COPYRIGHT OWNER" is as common as "COPYRIGHT HOLDER" in the disclaimer.
+    let body = normalize_license_body(&lower[start..end]).replace(
+        "in no event shall the copyright owner or contributors",
+        "in no event shall the copyright holder or contributors",
+    );
     if matches_bsd3_template(&body) {
         return Some("BSD-3-Clause");
     }
@@ -1574,6 +1612,27 @@ fn match_canonical_bsd(content: &str) -> Option<&'static str> {
         return Some("BSD-2-Clause");
     }
     None
+}
+
+/// Detect the bzip2 and CFITSIO licenses, which name no license and resemble BSD and MIT.
+///
+/// The whole file has to be the license: a notice file that quotes one of them among others
+/// would otherwise resolve to a single permissive id.
+fn match_canonical_text(content: &str) -> Option<&'static str> {
+    let text = normalize_license_body(content);
+    if text == *CFITSIO_NORMALIZED {
+        return Some("CFITSIO");
+    }
+
+    let (preamble, trailer) = text.split_once(BZIP2_NORMALIZED.as_str())?;
+    let preamble = preamble.trim_start_matches(['-', ' ']).trim_end();
+    let trailer = trailer.trim_matches(['-', ' ']);
+    let preamble_ok = preamble.starts_with("this program, \"bzip2\", the associated library")
+        && preamble.ends_with("all rights reserved.")
+        && preamble.len() <= 200;
+    let trailer_ok =
+        trailer.is_empty() || (trailer.starts_with("julian seward,") && trailer.len() <= 100);
+    (preamble_ok && trailer_ok).then_some("bzip2-1.0.6")
 }
 
 /// The user-defined license definitions from `.feluda.toml`.
@@ -1650,7 +1709,9 @@ pub fn detect_license_from_content(content: &str) -> Option<String> {
     }
     // Fallback: a canonical BSD-2/BSD-3 text that never names "BSD" is missed by the marker
     // rules above; match it structurally against the canonical template (issue #273).
-    match_canonical_bsd(content).map(str::to_string)
+    match_canonical_bsd(content)
+        .or_else(|| match_canonical_text(content))
+        .map(str::to_string)
 }
 
 /// The standardised SPDX source-header marker (SPDX spec, Annex E).
@@ -2094,6 +2155,7 @@ mod tests {
             ecosystem: Ecosystem::Cargo,
             sub_project: None,
             qualifiers: Default::default(),
+            stated_license: None,
         };
 
         assert_eq!(info.name(), "test_package");
@@ -2115,6 +2177,7 @@ mod tests {
             ecosystem: Ecosystem::Cargo,
             sub_project: None,
             qualifiers: Default::default(),
+            stated_license: None,
         };
 
         assert_eq!(info.get_license(), "No License");
@@ -2132,6 +2195,7 @@ mod tests {
             ecosystem: Ecosystem::Npm,
             sub_project: None,
             qualifiers: Default::default(),
+            stated_license: None,
         };
 
         assert_eq!(npm.purl().as_deref(), Some("pkg:npm/%40babel/core@7.24.0"));
@@ -2157,6 +2221,7 @@ mod tests {
             ecosystem: Ecosystem::Cargo,
             sub_project: None,
             qualifiers: Default::default(),
+            stated_license: None,
         };
 
         let json: serde_json::Value = serde_json::to_value(&info).unwrap();
@@ -2168,6 +2233,172 @@ mod tests {
         assert_eq!(json["purl"], "pkg:cargo/serde@1.0.219");
         // Unset optional fields stay out of the report, as before.
         assert!(json.get("sub_project").is_none());
+    }
+
+    fn finding(name: &str, license: &str) -> LicenseInfo {
+        LicenseInfo {
+            name: name.to_string(),
+            version: "1.0.0".to_string(),
+            license: Some(license.to_string()),
+            is_restrictive: false,
+            compatibility: LicenseCompatibility::Unknown,
+            osi_status: OsiStatus::Unknown,
+            ecosystem: Ecosystem::Maven,
+            sub_project: None,
+            qualifiers: Default::default(),
+            stated_license: None,
+        }
+    }
+
+    #[test]
+    fn test_stated_license_is_serialized_only_when_the_license_was_rewritten() {
+        let mut info = finding("guava", "Apache-2.0");
+        let json = serde_json::to_value(&info).unwrap();
+        assert!(json.get("stated_license").is_none(), "{json:#}");
+
+        info.stated_license = Some("Apache License, Version 2.0".to_string());
+        let json = serde_json::to_value(&info).unwrap();
+        assert_eq!(json["license"], "Apache-2.0");
+        assert_eq!(json["stated_license"], "Apache License, Version 2.0");
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_normalize_findings_rewrites_wording_and_reclassifies() {
+        let mut findings = vec![
+            finding("worded", "GPL (>= 2)"),
+            finding("titled", "Apache License, Version 2.0"),
+            finding("template", "MIT + file LICENSE"),
+            finding("already-an-id", "MIT"),
+            finding("unnameable", "Acme Shared Source License"),
+            finding("unresolved", "Unknown"),
+        ];
+        normalize_findings(&mut findings, false);
+
+        fn by_name<'a>(findings: &'a [LicenseInfo], name: &str) -> &'a LicenseInfo {
+            findings.iter().find(|info| info.name == name).unwrap()
+        }
+
+        // The analyzer classified the wording, which matches nothing. The id is copyleft.
+        let worded = by_name(&findings, "worded");
+        assert_eq!(worded.license.as_deref(), Some("GPL-2.0-or-later"));
+        assert_eq!(worded.stated_license.as_deref(), Some("GPL (>= 2)"));
+        assert!(worded.is_restrictive);
+        assert_eq!(worded.osi_status, OsiStatus::Approved);
+
+        let titled = by_name(&findings, "titled");
+        assert_eq!(titled.license.as_deref(), Some("Apache-2.0"));
+        assert_eq!(
+            titled.stated_license.as_deref(),
+            Some("Apache License, Version 2.0")
+        );
+        assert!(!titled.is_restrictive);
+        assert_eq!(titled.osi_status, OsiStatus::Approved);
+
+        assert_eq!(
+            by_name(&findings, "template").license.as_deref(),
+            Some("MIT")
+        );
+
+        // Nothing to rewrite, so nothing is recorded as rewritten.
+        for name in ["already-an-id", "unnameable", "unresolved"] {
+            assert_eq!(by_name(&findings, name).stated_license, None, "{name}");
+        }
+        assert_eq!(
+            by_name(&findings, "unnameable").license.as_deref(),
+            Some("Acme Shared Source License")
+        );
+        assert_eq!(
+            by_name(&findings, "unresolved").license.as_deref(),
+            Some("Unknown")
+        );
+
+        // A second pass finds ids, and leaves both the id and the wording alone.
+        normalize_findings(&mut findings, false);
+        let worded = by_name(&findings, "worded");
+        assert_eq!(worded.license.as_deref(), Some("GPL-2.0-or-later"));
+        assert_eq!(worded.stated_license.as_deref(), Some("GPL (>= 2)"));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_unversioned_gnu_titles_are_restrictive_without_an_id() {
+        // An empty table is what an offline run has: the restrictive list answers.
+        let offline = HashMap::new();
+        for title in [
+            "GNU General Public License",
+            "GNU Lesser General Public License",
+            "GNU Affero General Public License",
+            "GNU Library or Lesser General Public License (LGPL)",
+        ] {
+            assert!(
+                is_license_restrictive(&Some(title.to_string()), &offline, false),
+                "{title}"
+            );
+        }
+        // A choice with a permissive license in it is not copyleft.
+        assert!(!is_license_restrictive(
+            &Some("GPL or MIT".to_string()),
+            &offline,
+            false
+        ));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn test_gnu_licenses_with_a_license_file_are_restrictive() {
+        let registry = registry_with(&[
+            ("GPL-2.0", &["disclose-source"]),
+            ("GPL-3.0", &["disclose-source"]),
+            ("AGPL-3.0", &["disclose-source", "network-use-disclosure"]),
+            ("LGPL-3.0", &["disclose-source"]),
+            ("MIT", &["include-copyright"]),
+        ]);
+        let restrictive =
+            |text: &str| is_license_restrictive(&Some(text.to_string()), &registry, false);
+        for license in ["GPL-2", "GPL-3", "AGPL-3", "LGPL-3", "GPL (>= 2)"] {
+            for file in ["| file LICENSE", "+ file LICENSE", "+ file LICENCE"] {
+                let text = format!("{license} {file}");
+                assert!(restrictive(&text), "{text}");
+            }
+        }
+        for text in [
+            "MIT + file LICENSE",
+            "GPL-2 | MIT + file LICENSE",
+            "GPL-3 | MIT | file LICENSE",
+            "file LICENSE",
+        ] {
+            assert!(!restrictive(text), "{text}");
+        }
+
+        // The reported text stays as written.
+        let mut findings = vec![finding("ergm", "GPL-3 + file LICENSE")];
+        normalize_findings(&mut findings, false);
+        assert_eq!(findings[0].license.as_deref(), Some("GPL-3 + file LICENSE"));
+    }
+
+    #[test]
+    fn test_the_tables_answer_modified_ids_and_wording_by_the_bare_id() {
+        assert_eq!(table_key("GPL-2.0-or-later"), "GPL-2.0");
+        assert_eq!(table_key("GPL-3.0-only"), "GPL-3.0");
+        assert_eq!(table_key("GPL (>= 2)"), "GPL-2.0");
+        assert_eq!(table_key("Apache License (>= 2.0)"), "Apache-2.0");
+
+        assert_eq!(get_osi_status("GPL-2.0-or-later"), OsiStatus::Approved);
+        assert_eq!(get_osi_status("GPL-3.0-only"), OsiStatus::Approved);
+
+        assert_eq!(
+            is_single_license_compatible("LGPL-2.1-or-later", "GPL-3.0", false),
+            LicenseCompatibility::Compatible
+        );
+        assert_eq!(
+            is_single_license_compatible("MIT + file LICENSE", "MIT", false),
+            LicenseCompatibility::Compatible
+        );
+        assert_eq!(
+            is_single_license_compatible("GPL-3.0-or-later", "MIT", false),
+            LicenseCompatibility::Incompatible
+        );
     }
 
     #[test]
@@ -2602,6 +2833,56 @@ mod tests {
             )
         );
         assert_eq!(detect_license_from_content(&four_clause), None);
+    }
+
+    /// A license file as its project ships it.
+    fn license_fixture(name: &str) -> String {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/licenses")
+            .join(name);
+        fs::read_to_string(path).expect("license fixture should be readable")
+    }
+
+    #[test]
+    fn test_bsd_disclaimer_naming_the_copyright_owner() {
+        let openblas = license_fixture("openblas.txt");
+        assert!(openblas.contains("THE COPYRIGHT OWNER OR CONTRIBUTORS"));
+        assert_eq!(
+            detect_license_from_content(&openblas).as_deref(),
+            Some("BSD-3-Clause")
+        );
+
+        let bsd2 = format!(
+            "Copyright (c) 2024 Example\n\n{}",
+            CANONICAL_BSD_2_BODY.replace("COPYRIGHT HOLDER OR", "COPYRIGHT OWNER OR")
+        );
+        assert_eq!(
+            detect_license_from_content(&bsd2).as_deref(),
+            Some("BSD-2-Clause")
+        );
+    }
+
+    #[test]
+    fn test_bzip2_and_cfitsio_texts() {
+        assert_eq!(
+            detect_license_from_content(&license_fixture("bzip2.txt")).as_deref(),
+            Some("bzip2-1.0.6")
+        );
+        assert_eq!(
+            detect_license_from_content(&license_fixture("cfitsio.txt")).as_deref(),
+            Some("CFITSIO")
+        );
+    }
+
+    #[test]
+    fn test_bzip2_and_cfitsio_quoted_among_other_terms_stay_unknown() {
+        for name in ["bzip2.txt", "cfitsio.txt"] {
+            let file = license_fixture(name);
+            let before = format!("This product may not be resold. It bundles:\n\n{file}");
+            assert_eq!(detect_license_from_content(&before), None);
+            let after = format!("{file}\nThis software may not be used commercially.\n");
+            assert_eq!(detect_license_from_content(&after), None);
+        }
     }
 
     #[test]

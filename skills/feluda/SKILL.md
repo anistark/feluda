@@ -67,6 +67,7 @@ Trigger a full feluda scan if any of these appear:
 | PHP | `composer.json`, `composer.lock` |
 | C/C++ | `vcpkg.json`, `conanfile.txt`, `CMakeLists.txt` |
 | R | `DESCRIPTION`, `renv.lock` |
+| Julia | `Project.toml`, `Manifest.toml` |
 | Containers | `Dockerfile`, `Containerfile`, `docker-compose.yml` |
 | SBOM | `*.spdx.json`, `*.cdx.json`, `bom.json` |
 
@@ -165,6 +166,10 @@ machine full of packages never reads as a clean scan.
 ## Step 5 — Interpret and surface the results
 
 Parse the exit code from `FELUDA_EXIT:N`.
+
+If the output has a line starting with `❌ Could not read dependencies from`, the
+check is incomplete, whatever the exit code. Name the file and the reason, and
+don't report an all clear.
 
 ### Exit 0 — all clear
 

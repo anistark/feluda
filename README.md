@@ -194,7 +194,7 @@ feluda
 feluda --path /path/to/project/
 
 # Check with specific language
-feluda --language {rust|node|go|python|java|maven|gradle|c|cpp|r|ruby}
+feluda --language {rust|node|go|python|java|maven|gradle|c|cpp|r|ruby|julia}
 
 # Skip local file checks and force network lookup only
 feluda --no-local
@@ -631,6 +631,8 @@ Sample Output for a sample cargo.toml file containing `serde` and `tokio` depend
   }
 ]
 ```
+
+`license` is an SPDX id or expression wherever Feluda can name one. When a registry states a license in words ("Apache License, Version 2.0", `GPL (>= 2)`, `MIT + file LICENSE`), Feluda reports the id those words name (`Apache-2.0`, `GPL-2.0-or-later`, `MIT`) and adds a `stated_license` field with the registry's wording.
 
 ### YAML
 

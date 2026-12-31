@@ -35,7 +35,9 @@ use std::path::{Path, PathBuf};
 
 use crate::cli::with_spinner;
 use crate::debug::{log, FeludaError, FeludaResult, LogLevel};
-use crate::licenses::{classify_findings, LicenseCompatibility, LicenseInfo, OsiStatus};
+use crate::licenses::{
+    classify_findings, normalize_findings, LicenseCompatibility, LicenseInfo, OsiStatus,
+};
 use crate::purl::{Ecosystem, Qualifiers};
 
 /// Where a distribution records its identity, in preference order. The second is the fallback for
@@ -194,6 +196,7 @@ pub fn scan_tree(
 
     artifacts::resolve_missing_licenses(&mut findings, no_local);
     classify_findings(&mut findings, strict);
+    normalize_findings(&mut findings, strict);
     crate::clearlydefined::resolve_unknown_licenses(&mut findings, strict);
     Ok(findings)
 }
@@ -247,6 +250,7 @@ fn package_finding(
         ecosystem,
         sub_project: None,
         qualifiers,
+        stated_license: None,
     }
 }
 

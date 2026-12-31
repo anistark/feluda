@@ -69,6 +69,8 @@ Implementation Guidelines
           log(LogLevel::Warn, &format!("Failed to fetch {}: {}", package_name, err));
       }
 
+   A manifest or lockfile that can't be read is more than a log line, because an empty list looks like a project without dependencies. Call ``unreadable::check(&path)`` on every dependency file before parsing it, and ``unreadable::record(&path, reason)`` when a required tool fails and nothing else can list the dependencies.
+
 4. **Configuration Support**: Respect the ``max_depth`` configuration:
 
    .. code-block:: rust

@@ -4,16 +4,18 @@ use crate::cli;
 use crate::debug::{log, log_debug, FeludaResult, LogLevel};
 use crate::languages::{
     c::analyze_c_licenses, cpp::analyze_cpp_licenses, dotnet::analyze_dotnet_licenses,
-    go::analyze_go_licenses, java::analyze_java_licenses, node::analyze_js_licenses_with_no_local,
-    python::analyze_python_licenses, r::analyze_r_licenses, ruby::analyze_ruby_licenses,
-    rust::analyze_rust_licenses_with_metadata,
+    go::analyze_go_licenses, java::analyze_java_licenses, julia::analyze_julia_licenses,
+    node::analyze_js_licenses_with_no_local, python::analyze_python_licenses,
+    r::analyze_r_licenses, ruby::analyze_ruby_licenses, rust::analyze_rust_licenses_with_metadata,
 };
 use crate::languages::{
-    Language, CPP_PATHS, C_PATHS, DOTNET_PATHS, JAVA_PATHS, PYTHON_PATHS, RUBY_PATHS, R_PATHS,
+    Language, CPP_PATHS, C_PATHS, DOTNET_PATHS, JAVA_PATHS, JULIA_PATHS, PYTHON_PATHS, RUBY_PATHS,
+    R_PATHS,
 };
 use crate::licenses::{
     detect_project_license, is_license_compatible, LicenseCompatibility, LicenseInfo,
 };
+use crate::unreadable;
 use cargo_metadata::MetadataCommand;
 use rayon::prelude::*;
 use std::path::{Path, PathBuf};
@@ -206,6 +208,28 @@ fn check_which_java_file_exists(project_path: impl AsRef<Path>) -> Option<String
     None
 }
 
+fn check_which_julia_file_exists(project_path: impl AsRef<Path>) -> Option<String> {
+    for &path in JULIA_PATHS.iter() {
+        let full_path = Path::new(project_path.as_ref()).join(path);
+        if full_path.exists() {
+            log(
+                LogLevel::Info,
+                &format!("Found Julia project file: {}", full_path.display()),
+            );
+            return Some(path.to_string());
+        }
+    }
+
+    log(
+        LogLevel::Warn,
+        &format!(
+            "No Julia project file found in: {}",
+            project_path.as_ref().display()
+        ),
+    );
+    None
+}
+
 fn check_which_ruby_file_exists(project_path: impl AsRef<Path>) -> Option<String> {
     for &path in RUBY_PATHS.iter() {
         let full_path = Path::new(project_path.as_ref()).join(path);
@@ -293,6 +317,7 @@ pub fn parse_root_with_config(
         log(LogLevel::Info, &format!("Filtering by language: {lang}"));
     }
 
+    unreadable::reset();
     let project_roots = find_project_roots(&root_path)?;
 
     if project_roots.is_empty() {
@@ -351,15 +376,26 @@ pub fn parse_root_with_config(
         .flatten()
         .collect();
 
+    // Printed here rather than where it happens, so the lines don't land inside a spinner's.
+    unreadable::report();
+
     log(
         LogLevel::Info,
         &format!("Total dependencies found: {}", licenses.len()),
     );
 
-    // Filter out ignored licenses
+    // Registry wording becomes the SPDX expression it names before anything below reads it.
     let mut licenses = licenses;
+    crate::licenses::normalize_findings(&mut licenses, config.strict);
+
+    // Filter out ignored licenses. An `ignore` entry may have been written against the registry's
+    // wording, so that is checked as well as the id.
     let ignored_count = licenses.len();
-    licenses.retain(|license| !crate::licenses::is_license_ignored(license.license.as_deref()));
+    licenses.retain(|license| {
+        !crate::licenses::is_license_ignored(license.license.as_deref())
+            && (license.stated_license.is_none()
+                || !crate::licenses::is_license_ignored(license.stated_license.as_deref()))
+    });
     let filtered_count = licenses.len();
     if ignored_count != filtered_count {
         log(
@@ -423,6 +459,7 @@ fn matches_language(project_type: Language, language: &str) -> bool {
                 "dotnet" | ".net" | "csharp" | "c#" | "fsharp" | "f#"
             )
             | (Language::Java(_), "java" | "maven" | "gradle")
+            | (Language::Julia(_), "julia")
             | (Language::Rust(_), "rust")
             | (Language::Node(_), "node")
             | (Language::Go(_), "go")
@@ -473,6 +510,8 @@ fn parse_dependencies(
                             LogLevel::Error,
                             &format!("Failed to fetch cargo metadata: {err}"),
                         );
+                        // Nothing else lists a Rust project's dependencies.
+                        unreadable::record(&project_path, cargo_metadata_reason(&err));
                         Vec::new()
                     }
                 }
@@ -483,6 +522,7 @@ fn parse_dependencies(
                     LogLevel::Info,
                     &format!("Parsing Node.js project: {}", project_path.display()),
                 );
+                unreadable::check(&project_path);
 
                 indicator.update_progress("analyzing package.json");
 
@@ -505,10 +545,14 @@ fn parse_dependencies(
                         LogLevel::Info,
                         &format!("Parsing Go workspace: {}", go_work_path.display()),
                     );
+                    unreadable::check(&go_work_path);
                     indicator.update_progress("analyzing go.work");
 
-                    let deps =
-                        crate::languages::go::analyze_go_workspace_licenses(project_path, config);
+                    let deps = crate::languages::go::analyze_go_workspace_licenses(
+                        project_path,
+                        config,
+                        no_local,
+                    );
                     indicator.update_progress(&format!("found {} dependencies", deps.len()));
                     deps
                 } else {
@@ -517,12 +561,13 @@ fn parse_dependencies(
                         LogLevel::Info,
                         &format!("Parsing Go project: {}", project_path.display()),
                     );
+                    unreadable::check(&project_path);
 
                     indicator.update_progress("analyzing go.mod");
 
                     match project_path.to_str() {
                         Some(path_str) => {
-                            let deps = analyze_go_licenses(path_str, config);
+                            let deps = analyze_go_licenses(path_str, config, no_local);
                             indicator
                                 .update_progress(&format!("found {} dependencies", deps.len()));
                             deps
@@ -541,12 +586,15 @@ fn parse_dependencies(
                         LogLevel::Info,
                         &format!("Parsing Python project: {}", project_path.display()),
                     );
+                    if python_package_file != "requirements.txt" {
+                        unreadable::check(&project_path);
+                    }
 
                     indicator.update_progress(&format!("analyzing {python_package_file}"));
 
                     match project_path.to_str() {
                         Some(path_str) => {
-                            let deps = analyze_python_licenses(path_str, config);
+                            let deps = analyze_python_licenses(path_str, config, no_local);
                             indicator
                                 .update_progress(&format!("found {} dependencies", deps.len()));
                             deps
@@ -569,12 +617,13 @@ fn parse_dependencies(
                         LogLevel::Info,
                         &format!("Parsing C project: {}", project_path.display()),
                     );
+                    unreadable::check(&project_path);
 
                     indicator.update_progress(&format!("analyzing {c_build_file}"));
 
                     match project_path.to_str() {
                         Some(path_str) => {
-                            let deps = analyze_c_licenses(path_str, config);
+                            let deps = analyze_c_licenses(path_str, config, no_local);
                             indicator
                                 .update_progress(&format!("found {} dependencies", deps.len()));
                             deps
@@ -597,12 +646,13 @@ fn parse_dependencies(
                         LogLevel::Info,
                         &format!("Parsing C++ project: {}", project_path.display()),
                     );
+                    unreadable::check(&project_path);
 
                     indicator.update_progress(&format!("analyzing {cpp_build_file}"));
 
                     match project_path.to_str() {
                         Some(path_str) => {
-                            let deps = analyze_cpp_licenses(path_str, config);
+                            let deps = analyze_cpp_licenses(path_str, config, no_local);
                             indicator
                                 .update_progress(&format!("found {} dependencies", deps.len()));
                             deps
@@ -625,6 +675,7 @@ fn parse_dependencies(
                         LogLevel::Info,
                         &format!("Parsing Java project: {}", project_path.display()),
                     );
+                    unreadable::check(&project_path);
 
                     indicator.update_progress(&format!("analyzing {java_build_file}"));
 
@@ -653,12 +704,13 @@ fn parse_dependencies(
                         LogLevel::Info,
                         &format!("Parsing .NET project: {}", project_path.display()),
                     );
+                    unreadable::check(&project_path);
 
                     indicator.update_progress(&format!("analyzing {dotnet_project_file}"));
 
                     match project_path.to_str() {
                         Some(path_str) => {
-                            let deps = analyze_dotnet_licenses(path_str, config);
+                            let deps = analyze_dotnet_licenses(path_str, config, no_local);
                             indicator
                                 .update_progress(&format!("found {} dependencies", deps.len()));
                             deps
@@ -681,12 +733,13 @@ fn parse_dependencies(
                         LogLevel::Info,
                         &format!("Parsing R project: {}", project_path.display()),
                     );
+                    unreadable::check(&project_path);
 
                     indicator.update_progress(&format!("analyzing {r_package_file}"));
 
                     match project_path.to_str() {
                         Some(path_str) => {
-                            let deps = analyze_r_licenses(path_str, config);
+                            let deps = analyze_r_licenses(path_str, config, no_local);
                             indicator
                                 .update_progress(&format!("found {} dependencies", deps.len()));
                             deps
@@ -702,6 +755,35 @@ fn parse_dependencies(
                     Vec::new()
                 }
             },
+            Language::Julia(_) => match check_which_julia_file_exists(project_path) {
+                Some(julia_file) => {
+                    let project_path = Path::new(project_path).join(&julia_file);
+                    log(
+                        LogLevel::Info,
+                        &format!("Parsing Julia project: {}", project_path.display()),
+                    );
+                    unreadable::check(&project_path);
+
+                    indicator.update_progress(&format!("analyzing {julia_file}"));
+
+                    match project_path.to_str() {
+                        Some(path_str) => {
+                            let deps = analyze_julia_licenses(path_str, config, no_local);
+                            indicator
+                                .update_progress(&format!("found {} dependencies", deps.len()));
+                            deps
+                        }
+                        None => {
+                            log(LogLevel::Error, "Failed to convert Julia path to string");
+                            Vec::new()
+                        }
+                    }
+                }
+                None => {
+                    log(LogLevel::Error, "Julia project file not found");
+                    Vec::new()
+                }
+            },
             Language::Ruby(_) => match check_which_ruby_file_exists(project_path) {
                 Some(ruby_file) => {
                     let project_path = Path::new(project_path).join(&ruby_file);
@@ -709,12 +791,13 @@ fn parse_dependencies(
                         LogLevel::Info,
                         &format!("Parsing Ruby project: {}", project_path.display()),
                     );
+                    unreadable::check(&project_path);
 
                     indicator.update_progress(&format!("analyzing {ruby_file}"));
 
                     match project_path.to_str() {
                         Some(path_str) => {
-                            let deps = analyze_ruby_licenses(path_str, config);
+                            let deps = analyze_ruby_licenses(path_str, config, no_local);
                             indicator
                                 .update_progress(&format!("found {} dependencies", deps.len()));
                             deps
@@ -734,6 +817,17 @@ fn parse_dependencies(
     });
 
     Ok(licenses)
+}
+
+/// Why `cargo metadata` failed. Cargo may print progress and warnings before the error itself.
+fn cargo_metadata_reason(err: &cargo_metadata::Error) -> String {
+    match err {
+        cargo_metadata::Error::CargoMetadata { stderr } => stderr
+            .split_once("error: ")
+            .map_or(stderr.as_str(), |(_, reason)| reason)
+            .to_string(),
+        other => other.to_string(),
+    }
 }
 
 /// `MetadataCommand::exec`, run with the command deadline: `cargo metadata` may fetch the registry
@@ -1002,6 +1096,20 @@ mod tests {
         assert!(result.is_ok());
         let licenses = result.unwrap();
         assert!(licenses.is_empty());
+    }
+
+    #[test]
+    fn test_cargo_metadata_reason_skips_what_cargo_printed_before_the_error() {
+        let failed = |stderr: &str| cargo_metadata::Error::CargoMetadata {
+            stderr: stderr.to_string(),
+        };
+        assert_eq!(
+            cargo_metadata_reason(&failed(
+                "    Updating crates.io index\nwarning: unused key\nerror: no targets\nmore\n"
+            )),
+            "no targets\nmore\n"
+        );
+        assert_eq!(cargo_metadata_reason(&failed("killed")), "killed");
     }
 
     #[test]

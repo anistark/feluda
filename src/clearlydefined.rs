@@ -599,6 +599,7 @@ fn coordinates(info: &LicenseInfo) -> Option<String> {
         Ecosystem::Golang => ("go", "golang"),
         Ecosystem::Cran
         | Ecosystem::Conan
+        | Ecosystem::Julia
         | Ecosystem::Deb
         | Ecosystem::Rpm
         | Ecosystem::Apk
@@ -692,6 +693,7 @@ mod tests {
             ecosystem,
             sub_project: None,
             qualifiers: Default::default(),
+            stated_license: None,
         }
     }
 
@@ -758,6 +760,7 @@ mod tests {
             Ecosystem::Apk,
             Ecosystem::Cran,
             Ecosystem::Conan,
+            Ecosystem::Julia,
             Ecosystem::Generic,
         ] {
             let info = finding(ecosystem, "debian/libssl3", "3.0.15");

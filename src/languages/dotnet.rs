@@ -39,7 +39,11 @@ struct PackageLockInfo {
     dependencies: Option<HashMap<String, String>>,
 }
 
-pub fn analyze_dotnet_licenses(project_path: &str, config: &FeludaConfig) -> Vec<LicenseInfo> {
+pub fn analyze_dotnet_licenses(
+    project_path: &str,
+    config: &FeludaConfig,
+    no_local: bool,
+) -> Vec<LicenseInfo> {
     log(
         LogLevel::Info,
         &format!("Analyzing .NET dependencies from: {project_path}"),
@@ -90,7 +94,7 @@ pub fn analyze_dotnet_licenses(project_path: &str, config: &FeludaConfig) -> Vec
                     &format!("Processing dependency: {name} ({version})"),
                 );
 
-                let license = Some(fetch_license_for_nuget_package(&name, &version));
+                let license = Some(fetch_license_for_nuget_package(&name, &version, no_local));
                 let is_restrictive =
                     is_license_restrictive(&license, &known_licenses, config.strict);
 
@@ -114,6 +118,7 @@ pub fn analyze_dotnet_licenses(project_path: &str, config: &FeludaConfig) -> Vec
                     ecosystem: Ecosystem::Nuget,
                     sub_project: None,
                     qualifiers: Default::default(),
+                    stated_license: None,
                 }
             })
             .collect()
@@ -203,6 +208,8 @@ fn parse_csproj_file(csproj_path: &str) -> Result<Vec<NuGetPackage>, String> {
         LogLevel::Info,
         &format!("Parsing .csproj file: {csproj_path}"),
     );
+    crate::unreadable::check(Path::new(csproj_path));
+    check_central_packages(Path::new(csproj_path));
 
     let content =
         fs::read_to_string(csproj_path).map_err(|e| format!("Failed to read .csproj file: {e}"))?;
@@ -239,6 +246,20 @@ fn parse_csproj_file(csproj_path: &str) -> Result<Vec<NuGetPackage>, String> {
         &format!("Found {} packages in .csproj", packages.len()),
     );
     Ok(packages)
+}
+
+fn check_central_packages(csproj_path: &Path) {
+    let Some(dir) = csproj_path.parent() else {
+        return;
+    };
+    let dir = fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    for ancestor in dir.ancestors() {
+        let candidate = ancestor.join("Directory.Packages.props");
+        if candidate.is_file() {
+            crate::unreadable::check(&candidate);
+            break;
+        }
+    }
 }
 
 fn parse_project_references(content: &str, base_dir: &Path) -> Result<Vec<String>, String> {
@@ -374,9 +395,11 @@ fn parse_dotnet_list_output(output: &str) -> Result<Vec<(String, String)>, Strin
     Ok(packages)
 }
 
-pub(crate) fn fetch_license_for_nuget_package(name: &str, version: &str) -> String {
-    if let Ok(license) = fetch_from_local_nuget_cache(name, version) {
-        return license;
+pub(crate) fn fetch_license_for_nuget_package(name: &str, version: &str, no_local: bool) -> String {
+    if !no_local {
+        if let Ok(license) = fetch_from_local_nuget_cache(name, version) {
+            return license;
+        }
     }
 
     if let Ok(license) = fetch_from_nuget_api(name, version) {

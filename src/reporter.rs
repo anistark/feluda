@@ -1270,6 +1270,7 @@ mod tests {
                 ecosystem: Ecosystem::Cargo,
                 sub_project: None,
                 qualifiers: Default::default(),
+                stated_license: None,
             },
             LicenseInfo {
                 name: "crate2".to_string(),
@@ -1281,6 +1282,7 @@ mod tests {
                 ecosystem: Ecosystem::Cargo,
                 sub_project: None,
                 qualifiers: Default::default(),
+                stated_license: None,
             },
             LicenseInfo {
                 name: "crate3".to_string(),
@@ -1292,6 +1294,7 @@ mod tests {
                 ecosystem: Ecosystem::Cargo,
                 sub_project: None,
                 qualifiers: Default::default(),
+                stated_license: None,
             },
             LicenseInfo {
                 name: "crate4".to_string(),
@@ -1303,6 +1306,7 @@ mod tests {
                 ecosystem: Ecosystem::Cargo,
                 sub_project: None,
                 qualifiers: Default::default(),
+                stated_license: None,
             },
         ]
     }
@@ -1319,6 +1323,7 @@ mod tests {
                 ecosystem: Ecosystem::Cargo,
                 sub_project: None,
                 qualifiers: Default::default(),
+                stated_license: None,
             },
             LicenseInfo {
                 name: "crate2".to_string(),
@@ -1330,6 +1335,7 @@ mod tests {
                 ecosystem: Ecosystem::Cargo,
                 sub_project: None,
                 qualifiers: Default::default(),
+                stated_license: None,
             },
         ]
     }
@@ -1627,6 +1633,7 @@ mod tests {
             ecosystem: Ecosystem::Cargo,
             sub_project: None,
             qualifiers: Default::default(),
+            stated_license: None,
         };
 
         let tally = tally_licenses(&[
@@ -1713,6 +1720,7 @@ mod tests {
                 ecosystem: Ecosystem::Cargo,
                 sub_project: None,
                 qualifiers: Default::default(),
+                stated_license: None,
             },
             LicenseInfo {
                 name: "package2".to_string(),
@@ -1724,6 +1732,7 @@ mod tests {
                 ecosystem: Ecosystem::Cargo,
                 sub_project: None,
                 qualifiers: Default::default(),
+                stated_license: None,
             },
         ];
 
@@ -1758,6 +1767,7 @@ mod tests {
                 ecosystem: Ecosystem::Cargo,
                 sub_project: None,
                 qualifiers: Default::default(),
+                stated_license: None,
             },
             LicenseInfo {
                 name: "bad_package".to_string(),
@@ -1769,6 +1779,7 @@ mod tests {
                 ecosystem: Ecosystem::Cargo,
                 sub_project: None,
                 qualifiers: Default::default(),
+                stated_license: None,
             },
         ];
 
@@ -1803,6 +1814,7 @@ mod tests {
                 ecosystem: Ecosystem::Cargo,
                 sub_project: None,
                 qualifiers: Default::default(),
+                stated_license: None,
             },
             LicenseInfo {
                 name: "restrictive_package".to_string(),
@@ -1814,6 +1826,7 @@ mod tests {
                 ecosystem: Ecosystem::Cargo,
                 sub_project: None,
                 qualifiers: Default::default(),
+                stated_license: None,
             },
         ];
 
@@ -1847,6 +1860,7 @@ mod tests {
             ecosystem: Ecosystem::Cargo,
             sub_project: None,
             qualifiers: Default::default(),
+            stated_license: None,
         }];
 
         let config = ReportConfig::new(
@@ -1870,6 +1884,7 @@ mod tests {
             ecosystem: Ecosystem::Cargo,
             sub_project: None,
             qualifiers: Default::default(),
+            stated_license: None,
         }];
 
         let config = ReportConfig::new(
@@ -1893,6 +1908,7 @@ mod tests {
             ecosystem: Ecosystem::Cargo,
             sub_project: None,
             qualifiers: Default::default(),
+            stated_license: None,
         }];
 
         let config = ReportConfig::new(
@@ -1925,6 +1941,7 @@ mod tests {
             ecosystem: Ecosystem::Cargo,
             sub_project: None,
             qualifiers: Default::default(),
+            stated_license: None,
         }];
 
         let config = ReportConfig::new(
@@ -1999,6 +2016,7 @@ mod tests {
             ecosystem: Ecosystem::Cargo,
             sub_project: None,
             qualifiers: Default::default(),
+            stated_license: None,
         }];
         let temp_dir = setup();
         let output_path = temp_dir.path().join("clean.sarif");
@@ -2100,6 +2118,7 @@ mod tests {
             ecosystem: Ecosystem::Cargo,
             sub_project: None,
             qualifiers: Default::default(),
+            stated_license: None,
         }];
 
         output_github_format(
@@ -2121,6 +2140,7 @@ mod tests {
             ecosystem: Ecosystem::Cargo,
             sub_project: None,
             qualifiers: Default::default(),
+            stated_license: None,
         }];
 
         output_jenkins_format(
@@ -2143,6 +2163,7 @@ mod tests {
                 ecosystem: Ecosystem::Cargo,
                 sub_project: None,
                 qualifiers: Default::default(),
+                stated_license: None,
             },
             LicenseInfo {
                 name: "restrictive2".to_string(),
@@ -2154,6 +2175,7 @@ mod tests {
                 ecosystem: Ecosystem::Cargo,
                 sub_project: None,
                 qualifiers: Default::default(),
+                stated_license: None,
             },
         ];
 
@@ -2214,6 +2236,7 @@ mod tests {
             ecosystem: Ecosystem::Cargo,
             sub_project: None,
             qualifiers: Default::default(),
+            stated_license: None,
         }];
         print_workspace_breakdown(&data);
     }
@@ -2233,6 +2256,7 @@ mod tests {
                 ecosystem: Ecosystem::Cargo,
                 sub_project: Some("api, worker".into()),
                 qualifiers: Default::default(),
+                stated_license: None,
             },
             LicenseInfo {
                 name: "api-only".into(),
@@ -2244,6 +2268,7 @@ mod tests {
                 ecosystem: Ecosystem::Cargo,
                 sub_project: Some("api".into()),
                 qualifiers: Default::default(),
+                stated_license: None,
             },
         ];
         print_workspace_breakdown(&data);
@@ -2263,6 +2288,7 @@ mod tests {
             ecosystem: Ecosystem::Cargo,
             sub_project: Some("api".into()),
             qualifiers: Default::default(),
+            stated_license: None,
         }];
         print_verbose_table(&data, false, Some("MIT"));
     }

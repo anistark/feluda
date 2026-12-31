@@ -11,7 +11,8 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use semver::Version;
 use tempfile::TempDir;
@@ -106,6 +107,21 @@ fn rate_limited() -> String {
     format!("http://127.0.0.1:{port}")
 }
 
+/// Held while writing an executable and while starting a process. A process started by another
+/// test during the write inherits the open file until it execs, and running the executable
+/// meanwhile fails with "Text file busy".
+fn exec_lock() -> MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn write_script(path: &Path, content: &str) {
+    let _lock = exec_lock();
+    fs::write(path, content).expect("failed to write script");
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755))
+        .expect("failed to mark script executable");
+}
+
 struct Install {
     root: TempDir,
     exe: PathBuf,
@@ -119,7 +135,10 @@ impl Install {
         let root = tempfile::tempdir().expect("failed to create temp root");
         let exe = root.path().join(relative_path);
         fs::create_dir_all(exe.parent().expect("no parent")).expect("failed to create bin dir");
-        fs::copy(env!("CARGO_BIN_EXE_feluda"), &exe).expect("failed to copy feluda");
+        {
+            let _lock = exec_lock();
+            fs::copy(env!("CARGO_BIN_EXE_feluda"), &exe).expect("failed to copy feluda");
+        }
         let tools = root.path().join("tools");
         fs::create_dir_all(&tools).expect("failed to create tools dir");
         let log = root.path().join("tools.log");
@@ -134,30 +153,26 @@ impl Install {
 
     /// A tool that logs how it was called and then runs `body`.
     fn tool(&self, name: &str, body: &str) -> &Self {
-        let path = self.tools.join(name);
         let log = self.log.display();
-        fs::write(
-            &path,
-            format!("#!/bin/sh\necho \"{name} $*\" >> \"{log}\"\n{body}\n"),
-        )
-        .expect("failed to write fake tool");
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755))
-            .expect("failed to mark fake tool executable");
+        write_script(
+            &self.tools.join(name),
+            &format!("#!/bin/sh\necho \"{name} $*\" >> \"{log}\"\n{body}\n"),
+        );
         self
     }
 
     /// What `feluda --version` prints once the install has finished.
     fn reports_version(&self, version: &str) -> &Self {
-        let path = self.tools.join("feluda");
-        fs::write(&path, format!("#!/bin/sh\necho 'Feluda v{version}'\n"))
-            .expect("failed to write fake feluda");
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o755))
-            .expect("failed to mark fake feluda executable");
+        write_script(
+            &self.tools.join("feluda"),
+            &format!("#!/bin/sh\necho 'Feluda v{version}'\n"),
+        );
         self
     }
 
     fn run(&self, base: &str, args: &[&str]) -> Output {
-        Command::new(&self.exe)
+        let mut command = Command::new(&self.exe);
+        command
             .args(args)
             .current_dir(self.root.path())
             .env_clear()
@@ -167,8 +182,14 @@ impl Install {
             .env("FELUDA_CLEARLYDEFINED_ENABLED", "false")
             .env("FELUDA_UPDATE_INDEX", format!("{base}/index"))
             .env("FELUDA_UPDATE_RELEASES", format!("{base}/releases"))
-            .output()
-            .expect("failed to run feluda")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let child = {
+            let _lock = exec_lock();
+            command.spawn().expect("failed to run feluda")
+        };
+        child.wait_with_output().expect("failed to wait for feluda")
     }
 
     fn calls(&self) -> Vec<String> {
