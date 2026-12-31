@@ -3,11 +3,8 @@ name: CI
 on:
   workflow_dispatch:
   pull_request:
+    # No paths-ignore here: `main` requires these checks, and a skipped workflow never reports them.
     types: [opened, synchronize]
-    paths-ignore:
-      - '**/*.md'
-      - '**/*.yml'
-      - '!.github/workflows/ci.yml'
   push:
     branches:
       - main
