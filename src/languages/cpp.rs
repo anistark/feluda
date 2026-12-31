@@ -364,18 +364,20 @@ fn resolve_conan_transitive_at(
     project_options: &[ConanProjectOption],
 ) -> Vec<(String, String)> {
     let resolved_version = resolve_conan_version_at(base_url, package_name, version);
-    let overrides = project_options_for_package(project_options, package_name, &resolved_version);
-    fetch_conan_recipe_at(base_url, package_name, &resolved_version)
-        .map(|recipe| {
-            parse_conan_recipe_requires_with_options(&recipe, &overrides)
-                .into_iter()
-                .map(|(dep_name, dep_ver)| {
-                    let resolved_dep = resolve_conan_version_at(base_url, &dep_name, &dep_ver);
-                    (dep_name, resolved_dep)
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+    let Some(recipe) = fetch_conan_recipe_at(base_url, package_name, &resolved_version) else {
+        return Vec::new();
+    };
+    let mut deps = Vec::new();
+    for overrides in project_options_for_package(project_options, package_name, &resolved_version) {
+        for (dep_name, dep_ver) in parse_conan_recipe_requires_with_options(&recipe, &overrides) {
+            let resolved_dep = resolve_conan_version_at(base_url, &dep_name, &dep_ver);
+            let dep = (dep_name, resolved_dep);
+            if !deps.contains(&dep) {
+                deps.push(dep);
+            }
+        }
+    }
+    deps
 }
 
 fn resolve_cmake_transitive(
@@ -1884,7 +1886,10 @@ fn parse_conan_kv_option(entry: &str) -> Option<(String, ConanOptionValue)> {
 struct ConanProjectOption {
     pattern: String,
     option: String,
-    value: ConanOptionValue,
+    /// `None` when the project sets the option to something that can't be read as a literal.
+    value: Option<ConanOptionValue>,
+    /// Set under a condition, so the previous value is possible too.
+    conditional: bool,
 }
 
 fn conan_glob_matches(pattern: &str, text: &str) -> bool {
@@ -1953,7 +1958,8 @@ fn parse_conanfile_txt_options(content: &str) -> Vec<ConanProjectOption> {
                 options.push(ConanProjectOption {
                     pattern: pattern.to_string(),
                     option,
-                    value,
+                    value: Some(value),
+                    conditional: false,
                 });
             }
         }
@@ -1972,12 +1978,114 @@ fn parse_conanfile_py_options(content: &str) -> Vec<ConanProjectOption> {
                 options.push(ConanProjectOption {
                     pattern: pattern.to_string(),
                     option: option.to_string(),
-                    value,
+                    value: Some(value),
+                    conditional: false,
                 });
             }
         }
     }
+    options.extend(parse_conanfile_py_configure_options(content));
+
+    // Conan keeps one set of options per pattern and applies them in the order the patterns first
+    // appear, so setting an option again doesn't move its pattern to the end.
+    let mut patterns: Vec<String> = Vec::new();
+    for entry in &options {
+        if !patterns.contains(&entry.pattern) {
+            patterns.push(entry.pattern.clone());
+        }
+    }
+    options.sort_by_key(|entry| patterns.iter().position(|p| *p == entry.pattern));
     options
+}
+
+/// Parse `self.options["pkg"].name = value` assignments from the `configure()` method of a
+/// `conanfile.py` read as plain text.
+///
+/// Anything nested deeper than the method body, or after a nested `return`, may not run and is
+/// marked as conditional.
+fn parse_conanfile_py_configure_options(content: &str) -> Vec<ConanProjectOption> {
+    let lines: Vec<&str> = content.lines().collect();
+    let mut options = Vec::new();
+    let mut in_triple: Option<&'static [u8]> = None;
+    let mut paren_depth: usize = 0;
+    let mut continued = false;
+    let mut method_indent: Option<usize> = None;
+    let mut body_indent: Option<usize> = None;
+    let mut may_have_returned = false;
+
+    for (i, raw_line) in lines.iter().enumerate() {
+        let at_statement_start = in_triple.is_none() && paren_depth == 0 && !continued;
+        let line = if in_triple.is_some() {
+            match advance_triple_quote(raw_line, &mut in_triple) {
+                Some(rest) => rest,
+                None => continue,
+            }
+        } else {
+            raw_line
+        };
+
+        let code = strip_python_line_comment(line).trim();
+        if at_statement_start && !code.is_empty() {
+            let indent = python_line_indent(raw_line);
+            if method_indent.is_some_and(|m| indent <= m) {
+                method_indent = None;
+            }
+            if method_indent.is_some() {
+                let nested = indent > *body_indent.get_or_insert(indent);
+                let (statement, inline) = match find_top_level_colon(code) {
+                    Some(colon) if !code.starts_with("self.options[") => {
+                        (code[colon + 1..].trim(), true)
+                    }
+                    _ => (code, false),
+                };
+                if statement == "return" || statement.starts_with("return ") {
+                    if !nested && !inline {
+                        method_indent = None;
+                    }
+                    may_have_returned = true;
+                } else if let Some((pattern, option, rhs)) =
+                    split_conan_dependency_option(statement)
+                {
+                    let (expr, _) = collect_python_rhs_expr(&lines, i, rhs);
+                    options.push(ConanProjectOption {
+                        pattern,
+                        option,
+                        value: parse_python_option_literal(strip_outer_parens(&expr)),
+                        conditional: nested || inline || may_have_returned,
+                    });
+                }
+            } else if code.starts_with("def configure(") {
+                method_indent = Some(indent);
+                body_indent = None;
+                may_have_returned = false;
+            }
+        }
+
+        update_triple_quote_state(line, &mut in_triple);
+        if in_triple.is_none() {
+            update_python_continuation_state(line, &mut paren_depth, &mut continued);
+        }
+    }
+
+    options
+}
+
+/// Split `self.options["pkg"].name = value` into `(pattern, name, value)`.
+fn split_conan_dependency_option(statement: &str) -> Option<(String, String, &str)> {
+    let (key, rest) = statement.strip_prefix("self.options[")?.split_once(']')?;
+    let Some(ConanOptionValue::Str(mut pattern)) = parse_python_option_literal(key) else {
+        return None;
+    };
+    let (option, rhs) = rest.trim_start().strip_prefix('.')?.split_once('=')?;
+    let option = option.trim();
+    if !is_simple_ident(option) || rhs.starts_with('=') {
+        return None;
+    }
+    // Conan reads a plain name as every version of that package.
+    if !pattern.contains(['/', '*']) {
+        pattern.push_str("/*");
+    }
+    Some((pattern, option.to_string(), rhs.trim_start()))
 }
 
 fn parse_project_conan_options(project_dir: &Path) -> Vec<ConanProjectOption> {
@@ -1997,19 +2105,40 @@ fn parse_project_conan_options(project_dir: &Path) -> Vec<ConanProjectOption> {
     }
 }
 
+/// Every combination of project options that `package_name` can end up with. There is more than one
+/// only when some are set under a condition. A `None` value is unknown.
 fn project_options_for_package(
     options: &[ConanProjectOption],
     package_name: &str,
     version: &str,
-) -> HashMap<String, ConanOptionValue> {
-    let mut result = HashMap::new();
+) -> Vec<HashMap<String, Option<ConanOptionValue>>> {
+    const MAX_COMBINATIONS: usize = 64;
+
+    let mut results = vec![HashMap::new()];
     // In Conan, options are applied in declaration order so the last matching rule wins.
     for entry in options {
-        if conan_option_pattern_matches(&entry.pattern, package_name, version) {
-            result.insert(entry.option.clone(), entry.value.clone());
+        if !conan_option_pattern_matches(&entry.pattern, package_name, version) {
+            continue;
+        }
+        let mut value = entry.value.clone();
+        let mut unchanged = Vec::new();
+        if entry.conditional {
+            if results.len() < MAX_COMBINATIONS {
+                unchanged = results.clone();
+            } else {
+                value = None;
+            }
+        }
+        for result in &mut results {
+            result.insert(entry.option.clone(), value.clone());
+        }
+        for result in unchanged {
+            if !results.contains(&result) {
+                results.push(result);
+            }
         }
     }
-    result
+    results
 }
 
 /// Parse `default_options` from a Conan `conanfile.py` recipe read as plain text.
@@ -2651,12 +2780,15 @@ fn parse_conan_recipe_requires(recipe: &str) -> Vec<(String, String)> {
 
 fn parse_conan_recipe_requires_with_options(
     recipe: &str,
-    overrides: &HashMap<String, ConanOptionValue>,
+    overrides: &HashMap<String, Option<ConanOptionValue>>,
 ) -> Vec<(String, String)> {
     let mut defaults: HashMap<String, ConanOptionValue> =
         parse_conan_default_options(recipe).into_iter().collect();
     for (k, v) in overrides {
-        defaults.insert(k.clone(), v.clone());
+        match v {
+            Some(v) => defaults.insert(k.clone(), v.clone()),
+            None => defaults.remove(k),
+        };
     }
     let lines: Vec<&str> = recipe.lines().collect();
     let mut deps: Vec<(String, String)> = Vec::new();
@@ -3738,8 +3870,8 @@ class LibcurlConan(ConanFile):
         let opts = parse_conanfile_txt_options(txt);
         let resolved = project_options_for_package(&opts, "libcurl", "8.6.0");
         assert_eq!(
-            resolved.get("with_ssl"),
-            Some(&ConanOptionValue::Str("wolfssl".to_string()))
+            resolved[0].get("with_ssl"),
+            Some(&Some(ConanOptionValue::Str("wolfssl".to_string())))
         );
     }
 
@@ -3752,8 +3884,8 @@ class App(ConanFile):
         let opts = parse_conanfile_py_options(py_wolfssl_last);
         let resolved = project_options_for_package(&opts, "libcurl", "8.6.0");
         assert_eq!(
-            resolved.get("with_ssl"),
-            Some(&ConanOptionValue::Str("wolfssl".to_string()))
+            resolved[0].get("with_ssl"),
+            Some(&Some(ConanOptionValue::Str("wolfssl".to_string())))
         );
 
         let py_openssl_last = r#"
@@ -3763,8 +3895,122 @@ class App(ConanFile):
         let opts = parse_conanfile_py_options(py_openssl_last);
         let resolved = project_options_for_package(&opts, "libcurl", "8.6.0");
         assert_eq!(
-            resolved.get("with_ssl"),
-            Some(&ConanOptionValue::Str("openssl".to_string()))
+            resolved[0].get("with_ssl"),
+            Some(&Some(ConanOptionValue::Str("openssl".to_string())))
+        );
+    }
+
+    /// The TLS packages reported for `libcurl` when the project's conanfile has this `configure()`
+    /// body, indented by eight spaces.
+    fn libcurl_tls_packages(default_options: &str, configure_body: &str) -> Vec<String> {
+        let project = format!(
+            "class App(ConanFile):\n    default_options = {default_options}\n\n    def configure(self):\n{configure_body}\n\n    def build(self):\n        self.options[\"libcurl\"].with_ssl = \"mbedtls\"\n"
+        );
+        let recipe = r#"
+class LibcurlConan(ConanFile):
+    default_options = {"with_ssl": "openssl"}
+    def requirements(self):
+        if self.options.with_ssl == "openssl":
+            self.requires("openssl/3.2.1")
+        elif self.options.with_ssl == "wolfssl":
+            self.requires("wolfssl/5.6.6")
+        elif self.options.with_ssl == "mbedtls":
+            self.requires("mbedtls/3.5.0")
+"#;
+        let mut names = std::collections::BTreeSet::new();
+        for overrides in
+            project_options_for_package(&parse_conanfile_py_options(&project), "libcurl", "8.6.0")
+        {
+            for (name, _) in parse_conan_recipe_requires_with_options(recipe, &overrides) {
+                names.insert(name);
+            }
+        }
+        names.into_iter().collect()
+    }
+
+    #[test]
+    fn test_conanfile_py_configure_options() {
+        let wolfssl = ["wolfssl"];
+        for body in [
+            r#"        self.options["libcurl/*"].with_ssl = "wolfssl""#,
+            r#"        self.options["libcurl"].with_ssl = "wolfssl"  # comment"#,
+            r#"        self.options["*"].with_ssl = "wolfssl""#,
+            "        \"\"\"Set the options.\"\"\"\n        self.options['libcurl'].with_ssl = (\n            'wolfssl'\n        )",
+            "        if self.settings.os == \"Windows\":\n            self.options[\"libcurl\"].with_ssl = \"openssl\"\n        self.options[\"libcurl\"].with_ssl = \"wolfssl\"",
+        ] {
+            assert_eq!(libcurl_tls_packages("{}", body), wolfssl, "{body}");
+        }
+
+        // `configure()` wins over the same option in `default_options`.
+        assert_eq!(
+            libcurl_tls_packages(
+                r#"{"libcurl/*:with_ssl": "mbedtls"}"#,
+                r#"        self.options["libcurl"].with_ssl = "wolfssl""#
+            ),
+            wolfssl
+        );
+        // But not over a pattern that comes after its own one, as in Conan.
+        assert_eq!(
+            libcurl_tls_packages(
+                r#"{"*:with_ssl": "openssl", "libcurl/*:with_ssl": "mbedtls"}"#,
+                r#"        self.options["*"].with_ssl = "wolfssl""#
+            ),
+            ["mbedtls"]
+        );
+
+        // Not assignments.
+        for body in [
+            r#"        # self.options["libcurl"].with_ssl = "wolfssl""#,
+            r#"        assert self.options["libcurl"].with_ssl == "wolfssl""#,
+            "        \"\"\"\n        self.options[\"libcurl\"].with_ssl = \"wolfssl\"\n        \"\"\"",
+            "        return\n        self.options[\"libcurl\"].with_ssl = \"wolfssl\"",
+        ] {
+            assert_eq!(libcurl_tls_packages("{}", body), ["openssl"], "{body}");
+        }
+    }
+
+    #[test]
+    fn test_conanfile_py_conditional_configure_options_keep_both_values() {
+        for body in [
+            "        if self.settings.os == \"Windows\":\n            self.options[\"libcurl\"].with_ssl = \"wolfssl\"",
+            "        if self.settings.os == \"Windows\": self.options[\"libcurl\"].with_ssl = \"wolfssl\"",
+            "        if self.settings.os == \"Windows\":\n            return\n        self.options[\"libcurl\"].with_ssl = \"wolfssl\"",
+            "        if self.settings.os == \"Windows\": return\n        self.options[\"libcurl\"].with_ssl = \"wolfssl\"",
+        ] {
+            assert_eq!(
+                libcurl_tls_packages("{}", body),
+                ["openssl", "wolfssl"],
+                "{body}"
+            );
+        }
+
+        // Setting the value it already has under a condition changes nothing.
+        assert_eq!(
+            libcurl_tls_packages(
+                "{}",
+                "        if self.settings.os == \"Macos\":\n            self.options[\"libcurl\"].with_ssl = \"openssl\""
+            ),
+            ["openssl"]
+        );
+        // A value that can't be read could be any of them.
+        assert_eq!(
+            libcurl_tls_packages(
+                "{}",
+                r#"        self.options["libcurl"].with_ssl = self.options.tls"#
+            ),
+            ["mbedtls", "openssl", "wolfssl"]
+        );
+        // So could too many conditional options.
+        let many: String = (0..80)
+            .map(|n| {
+                format!(
+                    "        if a:\n            self.options[\"libcurl\"].with_ssl = \"tls{n}\"\n"
+                )
+            })
+            .collect();
+        assert_eq!(
+            libcurl_tls_packages("{}", &many),
+            ["mbedtls", "openssl", "wolfssl"]
         );
     }
 }
