@@ -483,8 +483,9 @@ fn parse_gradle_dependencies(content: &str) -> Vec<JavaDependency> {
     // Match: implementation(group: 'com.example', name: 'lib', version: '1.0')
     // Also without the parentheses (Groovy), with `group = "..."` (Kotlin),
     // with an unquoted version variable, or without a version (`RELEASE`).
+    // Other named options may appear between `name` and `version`.
     let named_re = Regex::new(
-        r#"(?m)(?:^|[{;])\s*(?:implementation|api|compileOnly|runtimeOnly|annotationProcessor|compile)(?:\s*\(|\s)\s*group\s*[:=]\s*['"]([^'"]+)['"]\s*,\s*name\s*[:=]\s*['"]([^'"]+)['"](?:\s*,\s*version\s*[:=]\s*(?:['"]([^'"]+)['"]|([A-Za-z_][A-Za-z0-9_.]*)))?"#,
+        r#"(?m)(?:^|[{;])\s*(?:implementation|api|compileOnly|runtimeOnly|annotationProcessor|compile)(?:\s*\(|\s)\s*group\s*[:=]\s*['"]([^'"]+)['"]\s*,\s*name\s*[:=]\s*['"]([^'"]+)['"](?:(?:\s*,\s*\w+\s*[:=]\s*(?:['"][^'"]*['"]|[\w.]+))*?\s*,\s*version\s*[:=]\s*(?:['"]([^'"]+)['"]|([A-Za-z_][A-Za-z0-9_.]*)))?"#,
     )
     .unwrap();
 
@@ -1491,6 +1492,35 @@ dependencies {
                 "com.example:with-parens:RELEASE",
                 "com.example:kotlin-no-ver:RELEASE",
                 "com.example:with-ext:RELEASE",
+            ]
+        );
+    }
+
+    #[test]
+    fn test_parse_gradle_dependencies_named_with_intervening_options() {
+        let content = r#"
+dependencies {
+    compileOnly group: "org.apache.ant", name: "ant", transitive: false, version: "1.10.14"
+    implementation(group: 'com.example', name: 'multi', classifier: 'tests', ext: 'jar',
+        version: project.sharedVersion)
+    runtimeOnly(group = "com.example", name = "kotlin", ext = "jar", version = "2.0")
+    api group: 'com.example', name: 'no-version', transitive: false
+    implementation group: 'com.example', name: 'next', version: '3.0', ext: 'jar'
+    // implementation group: 'commented', name: 'out', transitive: false, version: '1.0'
+}
+"#;
+        let found: Vec<String> = parse_gradle_dependencies(content)
+            .iter()
+            .map(|d| format!("{}:{}:{}", d.group_id, d.artifact_id, d.version))
+            .collect();
+        assert_eq!(
+            found,
+            [
+                "org.apache.ant:ant:1.10.14",
+                "com.example:multi:$project.sharedVersion",
+                "com.example:kotlin:2.0",
+                "com.example:no-version:RELEASE",
+                "com.example:next:3.0",
             ]
         );
     }
