@@ -10,8 +10,8 @@ use toml::Value as TomlValue;
 use crate::config::FeludaConfig;
 use crate::debug::{log, log_debug, log_error, LogLevel};
 use crate::licenses::{
-    detect_license_in_dir, fetch_licenses_from_github, is_license_restrictive, License,
-    LicenseCompatibility, LicenseInfo,
+    detect_license_from_content, detect_license_in_dir, fetch_licenses_from_github,
+    is_license_restrictive, License, LicenseCompatibility, LicenseInfo,
 };
 use crate::purl::Ecosystem;
 
@@ -144,12 +144,14 @@ pub fn analyze_python_licenses(
         }
     };
 
+    let project_root = Path::new(package_file_path)
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+
     // Check if it's a pyproject.toml file
     if package_file_path.ends_with("pyproject.toml") {
-        let project_root = Path::new(package_file_path)
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from("."));
         crate::unreadable::check(&project_root.join("uv.lock"));
         let attribution = build_uv_workspace_attribution(&project_root, package_file_path);
         if !attribution.is_empty() {
@@ -243,6 +245,7 @@ pub fn analyze_python_licenses(
 
                         licenses.extend(lookup_python_licenses(
                             all_deps,
+                            &project_root,
                             &attribution,
                             &known_licenses,
                             config,
@@ -265,6 +268,7 @@ pub fn analyze_python_licenses(
             resolve_python_dependencies(None, package_file_path, config.dependencies.max_depth);
         licenses.extend(lookup_python_licenses(
             all_deps,
+            &project_root,
             &HashMap::new(),
             &known_licenses,
             config,
@@ -283,13 +287,14 @@ pub fn analyze_python_licenses(
 /// `attribution` names the uv workspace members that declare a package, when there are any.
 fn lookup_python_licenses(
     deps: Vec<(String, String)>,
+    project_dir: &Path,
     attribution: &HashMap<String, BTreeSet<String>>,
     known_licenses: &HashMap<String, License>,
     config: &FeludaConfig,
     no_local: bool,
 ) -> Vec<LicenseInfo> {
     // Listed once for the whole list: each listing spawns `python3` and `python`.
-    let site_packages = if no_local {
+    let site_packages = if no_local || !deps.iter().any(|(name, _)| is_valid_pypi_name(name)) {
         Vec::new()
     } else {
         get_python_site_packages_paths()
@@ -303,11 +308,19 @@ fn lookup_python_licenses(
                     &format!("Processing dependency: {name} ({version})"),
                 );
 
-                let license = Some(fetch_license_for_python_package(
-                    &site_packages,
-                    &name,
-                    &version,
-                ));
+                let license = if is_valid_pypi_name(&name) {
+                    Some(fetch_license_for_python_package(
+                        &site_packages,
+                        &name,
+                        &version,
+                    ))
+                } else {
+                    Some(resolve_non_pypi_python_license(
+                        project_dir,
+                        &name,
+                        no_local,
+                    ))
+                };
                 let is_restrictive =
                     is_license_restrictive(&license, known_licenses, config.strict);
 
@@ -342,8 +355,168 @@ fn lookup_python_licenses(
     })
 }
 
+/// Whether `name` is a valid PEP 508 Python distribution name.
+///
+/// Distribution names contain only ASCII letters, digits, `.`, `-`, and `_`,
+/// starting and ending with a letter or digit. Local paths (`./unidecode`,
+/// `unidecode/`, `libs/../unidecode`, `.`), URLs, and variable paths are not
+/// valid names and must never be looked up on PyPI or in site-packages.
+fn is_valid_pypi_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    let Some((&first, &last)) = bytes.first().zip(bytes.last()) else {
+        return false;
+    };
+    first.is_ascii_alphanumeric()
+        && last.is_ascii_alphanumeric()
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
+/// Resolve the license for a requirement entry that is not a PyPI package name
+/// (such as a local path `./unidecode` or URL). Never queries PyPI.
+fn resolve_non_pypi_python_license(project_dir: &Path, spec: &str, no_local: bool) -> String {
+    if !no_local {
+        if let Some(license) = detect_local_python_package_license(project_dir, spec) {
+            log(
+                LogLevel::Info,
+                &format!("Found license in local path for {spec}: {license}"),
+            );
+            return license;
+        }
+    }
+    String::from("Unknown")
+}
+
+/// Strip trailing `[extra,...]` from a local path requirement (e.g. `./pkg[dev]`),
+/// leaving bracketed directory segments earlier in the path untouched.
+fn strip_trailing_extras(spec: &str) -> &str {
+    if let Some(without_close) = spec.strip_suffix(']') {
+        if let Some(open) = without_close.rfind('[') {
+            let after_last_sep = spec.rfind(['/', '\\']).map_or(0, |idx| idx + 1);
+            if open >= after_last_sep && open > 0 {
+                return spec[..open].trim_end();
+            }
+        }
+    }
+    spec
+}
+
+/// Resolve a non-PyPI requirement spec to a local directory when it points to one.
+fn local_python_package_dir(project_dir: &Path, spec: &str) -> Option<PathBuf> {
+    let raw = strip_trailing_extras(spec.trim());
+    if raw.is_empty() {
+        return None;
+    }
+
+    let candidate = if let Some(rest) = raw.strip_prefix("file://") {
+        let path_str = rest.strip_prefix("localhost").unwrap_or(rest);
+        if !path_str.starts_with('/') {
+            return None;
+        }
+        #[cfg(windows)]
+        let path_str = {
+            let bytes = path_str.as_bytes();
+            if bytes.len() >= 3
+                && bytes[0] == b'/'
+                && bytes[1].is_ascii_alphabetic()
+                && bytes[2] == b':'
+            {
+                &path_str[1..]
+            } else {
+                path_str
+            }
+        };
+        PathBuf::from(path_str)
+    } else if raw.contains("://") {
+        return None;
+    } else {
+        project_dir.join(raw)
+    };
+
+    candidate.is_dir().then_some(candidate)
+}
+
+/// Read the license declared in a local Python package directory:
+/// first `pyproject.toml` (`[project].license`, `[project].classifiers`,
+/// `[tool.poetry].license`), then license files / SPDX headers in the directory.
+fn detect_local_python_package_license(project_dir: &Path, spec: &str) -> Option<String> {
+    let dir = local_python_package_dir(project_dir, spec)?;
+    license_from_local_pyproject(&dir).or_else(|| detect_license_in_dir(&dir))
+}
+
+fn license_from_local_pyproject(dir: &Path) -> Option<String> {
+    let content = fs::read_to_string(dir.join("pyproject.toml")).ok()?;
+    let toml: TomlValue = toml::from_str(&content).ok()?;
+
+    if let Some(project) = toml.get("project").and_then(TomlValue::as_table) {
+        if let Some(license_val) = project.get("license") {
+            if let Some(license) = license_val
+                .as_str()
+                .map(str::trim)
+                .filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("UNKNOWN"))
+            {
+                return Some(license.to_string());
+            }
+            if let Some(table) = license_val.as_table() {
+                if let Some(text) = table
+                    .get("text")
+                    .and_then(TomlValue::as_str)
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("UNKNOWN"))
+                {
+                    if !text.contains('\n') && text.len() <= 100 {
+                        return Some(text.to_string());
+                    }
+                    if let Some(spdx) = detect_license_from_content(text) {
+                        return Some(spdx);
+                    }
+                }
+                if let Some(file) = table.get("file").and_then(TomlValue::as_str).map(str::trim) {
+                    let rel = Path::new(file);
+                    if !file.is_empty()
+                        && !rel.is_absolute()
+                        && !rel
+                            .components()
+                            .any(|c| matches!(c, std::path::Component::ParentDir))
+                    {
+                        if let Ok(text) = fs::read_to_string(dir.join(rel)) {
+                            if let Some(spdx) = detect_license_from_content(&text) {
+                                return Some(spdx);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(classifiers) = project.get("classifiers").and_then(TomlValue::as_array) {
+            if let Some(title) = classifiers
+                .iter()
+                .filter_map(TomlValue::as_str)
+                .filter(|c| c.starts_with("License ::"))
+                .filter_map(|c| c.rsplit(" :: ").next())
+                .find(|title| *title != "OSI Approved")
+            {
+                return Some(title.to_string());
+            }
+        }
+    }
+
+    toml.get("tool")
+        .and_then(|t| t.get("poetry"))
+        .and_then(|p| p.get("license"))
+        .and_then(TomlValue::as_str)
+        .map(str::trim)
+        .filter(|v| !v.is_empty() && !v.eq_ignore_ascii_case("UNKNOWN"))
+        .map(str::to_string)
+}
+
 /// Fetch the license for a Python dependency, trying local sources first, then PyPI
 pub fn fetch_license_for_python_dependency(name: &str, version: &str, no_local: bool) -> String {
+    if !is_valid_pypi_name(name) {
+        return String::from("Unknown");
+    }
     let site_packages = if no_local {
         Vec::new()
     } else {
@@ -359,6 +532,10 @@ fn fetch_license_for_python_package(
     name: &str,
     version: &str,
 ) -> String {
+    if !is_valid_pypi_name(name) {
+        return String::from("Unknown");
+    }
+
     if let Some(license) = get_license_from_local_site_packages(site_packages, name) {
         log(
             LogLevel::Info,
@@ -374,6 +551,9 @@ fn get_license_from_local_site_packages(
     site_packages: &[PathBuf],
     package_name: &str,
 ) -> Option<String> {
+    if !is_valid_pypi_name(package_name) {
+        return None;
+    }
     for site_packages in site_packages {
         if let Some(license) = check_site_package_metadata(site_packages, package_name) {
             return Some(license);
@@ -509,6 +689,10 @@ static PYPI_JSON: OnceLock<Mutex<HashMap<String, Option<Arc<Value>>>>> = OnceLoc
 /// as a version and a miss falls back to the latest release rather than leaving the package
 /// unknown.
 fn fetch_pypi_json(name: &str, version: &str) -> Option<Arc<Value>> {
+    if !is_valid_pypi_name(name) {
+        return None;
+    }
+
     let key = format!("{name}@{version}");
     let cache = PYPI_JSON.get_or_init(Default::default);
     if let Some(cached) = cache.lock().ok().and_then(|c| c.get(&key).cloned()) {
@@ -846,7 +1030,8 @@ fn resolve_with_uv(
 ) -> Result<(Vec<(String, String)>, bool), String> {
     let project_dir = Path::new(package_file_path)
         .parent()
-        .ok_or("Cannot determine project directory")?;
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
 
     log(
         LogLevel::Info,
@@ -2004,5 +2189,300 @@ dependencies = ["click>=8.0"]
 
         let info = serde_json::json!({ "license": "", "classifiers": ["License :: OSI Approved"] });
         assert_eq!(license_from_pypi_info(&info), None);
+    }
+
+    #[test]
+    fn is_valid_pypi_name_accepts_pep508_names_and_rejects_paths_and_urls() {
+        for valid in [
+            "a",
+            "unidecode",
+            "requests",
+            "typing-extensions",
+            "Flask_SQLAlchemy",
+            "zope.interface",
+            "ruamel.yaml",
+        ] {
+            assert!(is_valid_pypi_name(valid), "expected valid: {valid}");
+        }
+
+        for invalid in [
+            "",
+            ".",
+            "..",
+            "./unidecode",
+            "unidecode/",
+            "libs/../unidecode",
+            "../mypkg",
+            "/opt/mypkg",
+            r".\unidecode",
+            "./unidecode[dev]",
+            "git+https://github.com/psf/requests.git@main",
+            "file:///opt/mypkg",
+            "${INSTALL_ROOT}/mypkg.whl",
+            "-e",
+            "unidecode.",
+        ] {
+            assert!(!is_valid_pypi_name(invalid), "expected invalid: {invalid}");
+        }
+    }
+
+    #[test]
+    fn local_paths_never_query_pypi_for_license_or_dependencies() {
+        let local_paths = [
+            "./unidecode",
+            "unidecode/",
+            "libs/../unidecode",
+            "./flask",
+            "git+https://github.com/psf/requests.git",
+        ];
+
+        for path in local_paths {
+            assert!(fetch_pypi_json(path, "latest").is_none(), "{path}");
+            assert_eq!(fetch_license_from_pypi(path, "latest"), "Unknown", "{path}");
+            assert_eq!(
+                fetch_license_for_python_dependency(path, "latest", true),
+                "Unknown",
+                "{path}"
+            );
+            assert!(
+                fetch_pypi_dependencies(path, "latest").unwrap().is_empty(),
+                "{path}"
+            );
+        }
+
+        let direct: Vec<(String, String)> = local_paths
+            .iter()
+            .map(|p| ((*p).to_string(), "latest".to_string()))
+            .collect();
+        let resolved = resolve_with_pypi(&direct, 3);
+        let mut expected = direct;
+        expected.sort();
+        assert_eq!(resolved, expected);
+    }
+
+    #[test]
+    fn local_paths_never_match_unrelated_site_packages() {
+        let temp_dir = TempDir::new().unwrap();
+        let site_packages = temp_dir.path().join("site-packages");
+        let pkg_dir = site_packages.join("unidecode");
+        fs::create_dir_all(&pkg_dir).unwrap();
+        fs::write(
+            pkg_dir.join("LICENSE"),
+            "GNU GENERAL PUBLIC LICENSE\nVersion 2, June 1991\n",
+        )
+        .unwrap();
+        let dist_info = site_packages.join("unidecode.dist-info");
+        fs::create_dir_all(&dist_info).unwrap();
+        fs::write(
+            dist_info.join("METADATA"),
+            "Name: unidecode\nLicense: GPL-2.0\n",
+        )
+        .unwrap();
+
+        // Real package name still matches site-packages.
+        assert_eq!(
+            get_license_from_local_site_packages(std::slice::from_ref(&site_packages), "unidecode")
+                .as_deref(),
+            Some("GPL-2.0")
+        );
+
+        // Local paths must never resolve against an unrelated package in site-packages.
+        for path in ["./unidecode", "unidecode/", "libs/../unidecode"] {
+            assert_eq!(
+                get_license_from_local_site_packages(std::slice::from_ref(&site_packages), path),
+                None,
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn local_path_requirements_read_local_folder_license_with_and_without_uv() {
+        let temp_dir = TempDir::new().unwrap();
+        let root = temp_dir.path();
+        fs::create_dir_all(root.join("unidecode")).unwrap();
+        fs::create_dir_all(root.join("libs")).unwrap();
+        fs::write(
+            root.join("unidecode/pyproject.toml"),
+            "[project]\nname = \"unidecode\"\nversion = \"0.1\"\nlicense = \"MIT\"\n",
+        )
+        .unwrap();
+
+        let config = FeludaConfig::default();
+        let known = HashMap::new();
+
+        for spec in ["./unidecode", "unidecode/", "libs/../unidecode"] {
+            // Non-uv path: read_requirements -> resolve_with_pypi -> lookup_python_licenses
+            let req_path = root.join("requirements.txt");
+            fs::write(&req_path, format!("{spec}\n")).unwrap();
+            let without_uv_deps = resolve_with_pypi(&read_requirements(&req_path, false), 3);
+            assert_eq!(
+                without_uv_deps,
+                vec![(spec.to_string(), "latest".to_string())]
+            );
+            let without_uv = lookup_python_licenses(
+                without_uv_deps,
+                root,
+                &HashMap::new(),
+                &known,
+                &config,
+                false,
+            );
+
+            // uv path: parse_pip_compile_output -> lookup_python_licenses
+            let uv_stdout = format!(
+                "# This file was autogenerated by uv\n{spec}\n    # via -r requirements.txt\n"
+            );
+            let with_uv_deps = parse_pip_compile_output(&uv_stdout);
+            assert_eq!(with_uv_deps, vec![(spec.to_string(), "latest".to_string())]);
+            let with_uv =
+                lookup_python_licenses(with_uv_deps, root, &HashMap::new(), &known, &config, false);
+
+            assert_eq!(without_uv.len(), 1, "{spec}");
+            assert_eq!(with_uv.len(), 1, "{spec}");
+            for findings in [&without_uv, &with_uv] {
+                assert_eq!(findings[0].name, spec);
+                assert_eq!(findings[0].license.as_deref(), Some("MIT"), "{spec}");
+                assert!(!findings[0].is_restrictive, "{spec}");
+            }
+
+            // Respects --no-local while still listing the path and never querying PyPI.
+            let no_local_findings = lookup_python_licenses(
+                vec![(spec.to_string(), "latest".to_string())],
+                root,
+                &HashMap::new(),
+                &known,
+                &config,
+                true,
+            );
+            assert_eq!(no_local_findings.len(), 1);
+            assert_eq!(no_local_findings[0].name, spec);
+            assert_eq!(no_local_findings[0].license.as_deref(), Some("Unknown"));
+        }
+    }
+
+    #[test]
+    fn local_path_requirements_handle_missing_dirs_urls_and_pyproject_formats() {
+        let temp_dir = TempDir::new().unwrap();
+        let root = temp_dir.path();
+
+        // Missing folder (including libs/../unidecode when libs/ does not exist) -> Unknown, still listed.
+        fs::create_dir_all(root.join("unidecode")).unwrap();
+        fs::write(
+            root.join("unidecode/pyproject.toml"),
+            "[project]\nname = \"unidecode\"\nlicense = \"MIT\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            detect_local_python_package_license(root, "libs/../unidecode"),
+            None
+        );
+        assert_eq!(
+            detect_local_python_package_license(root, "./does-not-exist"),
+            None
+        );
+        assert_eq!(
+            detect_local_python_package_license(root, "git+https://github.com/psf/requests.git"),
+            None
+        );
+
+        // Trailing extras on a local path.
+        assert_eq!(
+            detect_local_python_package_license(root, "./unidecode[dev]").as_deref(),
+            Some("MIT")
+        );
+
+        // file:// URL pointing to a local directory.
+        let file_url = format!("file://{}", root.join("unidecode").display());
+        assert_eq!(
+            detect_local_python_package_license(root, &file_url).as_deref(),
+            Some("MIT")
+        );
+
+        // [project].license = { text = ... }
+        let pkg_text = root.join("pkg_text");
+        fs::create_dir_all(&pkg_text).unwrap();
+        fs::write(
+            pkg_text.join("pyproject.toml"),
+            "[project]\nname = \"pkg-text\"\nlicense = { text = \"Apache-2.0\" }\n",
+        )
+        .unwrap();
+        assert_eq!(
+            detect_local_python_package_license(root, "./pkg_text").as_deref(),
+            Some("Apache-2.0")
+        );
+
+        // [project].license = { file = ... } and parent-traversal rejection.
+        fs::write(
+            root.join("OUTSIDE_LICENSE"),
+            "Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the \"Software\"), to deal in the Software without restriction",
+        )
+        .unwrap();
+        let pkg_file = root.join("pkg_file");
+        fs::create_dir_all(&pkg_file).unwrap();
+        fs::write(
+            pkg_file.join("CUSTOM_LICENSE.txt"),
+            "Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the \"Software\"), to deal in the Software without restriction",
+        )
+        .unwrap();
+        fs::write(
+            pkg_file.join("pyproject.toml"),
+            "[project]\nname = \"pkg-file\"\nlicense = { file = \"CUSTOM_LICENSE.txt\" }\n",
+        )
+        .unwrap();
+        assert_eq!(
+            detect_local_python_package_license(root, "./pkg_file").as_deref(),
+            Some("MIT")
+        );
+
+        let pkg_escape = root.join("pkg_escape");
+        fs::create_dir_all(&pkg_escape).unwrap();
+        fs::write(
+            pkg_escape.join("pyproject.toml"),
+            "[project]\nname = \"pkg-escape\"\nlicense = { file = \"../OUTSIDE_LICENSE\" }\n",
+        )
+        .unwrap();
+        assert_eq!(
+            detect_local_python_package_license(root, "./pkg_escape"),
+            None
+        );
+
+        // Fallback to LICENSE file when pyproject.toml has no license field.
+        let pkg_lic = root.join("pkg_lic");
+        fs::create_dir_all(&pkg_lic).unwrap();
+        fs::write(
+            pkg_lic.join("LICENSE"),
+            "Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the \"Software\"), to deal in the Software without restriction",
+        )
+        .unwrap();
+        assert_eq!(
+            detect_local_python_package_license(root, "./pkg_lic").as_deref(),
+            Some("MIT")
+        );
+
+        // [project].classifiers and [tool.poetry].license
+        let pkg_cls = root.join("pkg_cls");
+        fs::create_dir_all(&pkg_cls).unwrap();
+        fs::write(
+            pkg_cls.join("pyproject.toml"),
+            "[project]\nname = \"pkg-cls\"\nclassifiers = [\"License :: OSI Approved :: BSD License\"]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            detect_local_python_package_license(root, "./pkg_cls").as_deref(),
+            Some("BSD License")
+        );
+
+        let pkg_poetry = root.join("pkg_poetry");
+        fs::create_dir_all(&pkg_poetry).unwrap();
+        fs::write(
+            pkg_poetry.join("pyproject.toml"),
+            "[tool.poetry]\nname = \"pkg-poetry\"\nlicense = \"ISC\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            detect_local_python_package_license(root, "./pkg_poetry").as_deref(),
+            Some("ISC")
+        );
     }
 }
