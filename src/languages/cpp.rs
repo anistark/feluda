@@ -180,7 +180,7 @@ fn detect_cpp_dependencies_with_type(
 }
 
 fn resolve_cpp_dependencies(
-    _project_path: &str,
+    project_path: &str,
     direct_deps: &[(String, String)],
     package_manager: CppPackageManager,
     max_depth: u32,
@@ -189,6 +189,13 @@ fn resolve_cpp_dependencies(
         LogLevel::Info,
         &format!("Resolving C++ dependencies (including transitive up to depth {max_depth})"),
     );
+
+    let conan_project_options = if matches!(package_manager, CppPackageManager::Conan) {
+        let project_dir = Path::new(project_path).parent().unwrap_or(Path::new("."));
+        parse_project_conan_options(project_dir)
+    } else {
+        Vec::new()
+    };
 
     let mut all_dependencies = Vec::new();
     let mut visited = HashSet::new();
@@ -221,7 +228,8 @@ fn resolve_cpp_dependencies(
             &format!("Resolving transitive dependencies for: {name} (depth {depth})"),
         );
 
-        if let Ok(transitive_deps) = resolve_cpp_transitive_deps(&name, &version, &package_manager)
+        if let Ok(transitive_deps) =
+            resolve_cpp_transitive_deps(&name, &version, &package_manager, &conan_project_options)
         {
             log(
                 LogLevel::Trace,
@@ -270,10 +278,13 @@ fn resolve_cpp_transitive_deps(
     package_name: &str,
     version: &str,
     package_manager: &CppPackageManager,
+    conan_project_options: &[ConanProjectOption],
 ) -> Result<Vec<(String, String)>, String> {
     match package_manager {
         CppPackageManager::Vcpkg => resolve_vcpkg_transitive(package_name, version),
-        CppPackageManager::Conan => resolve_conan_transitive(package_name, version),
+        CppPackageManager::Conan => {
+            resolve_conan_transitive(package_name, version, conan_project_options)
+        }
         CppPackageManager::CMake => resolve_cmake_transitive(package_name, version),
         CppPackageManager::Bazel => resolve_bazel_transitive(package_name, version),
         CppPackageManager::Unknown => Ok(Vec::new()),
@@ -325,12 +336,14 @@ fn resolve_vcpkg_transitive(
 fn resolve_conan_transitive(
     package_name: &str,
     version: &str,
+    project_options: &[ConanProjectOption],
 ) -> Result<Vec<(String, String)>, String> {
     let endpoint = conan_endpoint();
     Ok(resolve_conan_transitive_at(
         &endpoint,
         package_name,
         version,
+        project_options,
     ))
 }
 
@@ -338,9 +351,11 @@ fn resolve_conan_transitive_at(
     base_url: &str,
     package_name: &str,
     version: &str,
+    project_options: &[ConanProjectOption],
 ) -> Vec<(String, String)> {
+    let overrides = project_options_for_package(project_options, package_name, version);
     fetch_conan_recipe_at(base_url, package_name, version)
-        .map(|recipe| parse_conan_recipe_requires(&recipe))
+        .map(|recipe| parse_conan_recipe_requires_with_options(&recipe, &overrides))
         .unwrap_or_default()
 }
 
@@ -1491,15 +1506,148 @@ fn parse_conan_kv_option(entry: &str) -> Option<(String, ConanOptionValue)> {
     Some((key.to_string(), value))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ConanProjectOption {
+    pattern: String,
+    option: String,
+    value: ConanOptionValue,
+}
+
+fn conan_glob_matches(pattern: &str, text: &str) -> bool {
+    let p = pattern.as_bytes();
+    let t = text.as_bytes();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti: usize = 0;
+
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == t[ti] {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn conan_option_pattern_matches(pattern: &str, package_name: &str, version: &str) -> bool {
+    if pattern == "*" || pattern == "*/*" {
+        return true;
+    }
+    if pattern.contains('/') {
+        let target = format!("{package_name}/{version}");
+        conan_glob_matches(pattern, &target)
+    } else {
+        conan_glob_matches(pattern, package_name)
+    }
+}
+
+fn parse_conanfile_txt_options(content: &str) -> Vec<ConanProjectOption> {
+    let mut options = Vec::new();
+    let mut in_options_section = false;
+
+    for line in content.lines() {
+        let code = strip_python_line_comment(line).trim();
+        if code.is_empty() {
+            continue;
+        }
+        if code.starts_with('[') && code.ends_with(']') {
+            in_options_section = code == "[options]";
+            continue;
+        }
+        if !in_options_section {
+            continue;
+        }
+        if let Some((pattern, kv)) = code.split_once(':') {
+            let pattern = pattern.trim();
+            if pattern.is_empty() {
+                continue;
+            }
+            if let Some((option, value)) = parse_conan_kv_option(kv.trim()) {
+                options.push(ConanProjectOption {
+                    pattern: pattern.to_string(),
+                    option,
+                    value,
+                });
+            }
+        }
+    }
+
+    options
+}
+
+fn parse_conanfile_py_options(content: &str) -> Vec<ConanProjectOption> {
+    let mut options = Vec::new();
+    for (key, value) in parse_conan_default_options(content) {
+        if let Some((pattern, option)) = key.split_once(':') {
+            let pattern = pattern.trim();
+            let option = option.trim();
+            if !pattern.is_empty() && !option.is_empty() {
+                options.push(ConanProjectOption {
+                    pattern: pattern.to_string(),
+                    option: option.to_string(),
+                    value,
+                });
+            }
+        }
+    }
+    options
+}
+
+fn parse_project_conan_options(project_dir: &Path) -> Vec<ConanProjectOption> {
+    let conanfile_txt = project_dir.join("conanfile.txt");
+    let conanfile_py = project_dir.join("conanfile.py");
+
+    if conanfile_txt.exists() {
+        fs::read_to_string(&conanfile_txt)
+            .map(|content| parse_conanfile_txt_options(&content))
+            .unwrap_or_default()
+    } else if conanfile_py.exists() {
+        fs::read_to_string(&conanfile_py)
+            .map(|content| parse_conanfile_py_options(&content))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    }
+}
+
+fn project_options_for_package(
+    options: &[ConanProjectOption],
+    package_name: &str,
+    version: &str,
+) -> HashMap<String, ConanOptionValue> {
+    let mut result = HashMap::new();
+    // In Conan, options are applied in declaration order so the last matching rule wins.
+    for entry in options {
+        if conan_option_pattern_matches(&entry.pattern, package_name, version) {
+            result.insert(entry.option.clone(), entry.value.clone());
+        }
+    }
+    result
+}
+
 /// Parse `default_options` from a Conan `conanfile.py` recipe read as plain text.
 ///
-/// Handles standard dict literals (`default_options = {"with_x": False, ...}`), legacy
-/// `"key=value"` tuples/lists/strings, and follow-up subscript overrides such as
-/// `default_options["fPIC"] = True`. Dynamic entries (such as dict comprehensions) are ignored so
-/// unknown options remain conservatively included.
-fn parse_conan_default_options(recipe: &str) -> HashMap<String, ConanOptionValue> {
+/// Returns entries in declaration order so callers that match wildcard patterns preserve Conan's
+/// last-match-wins semantics. Handles standard dict literals
+/// (`default_options = {"with_x": False, ...}`), legacy `"key=value"` tuples/lists/strings, and
+/// follow-up subscript overrides such as `default_options["fPIC"] = True`. Dynamic entries (such
+/// as dict comprehensions) are ignored so unknown options remain conservatively included.
+fn parse_conan_default_options(recipe: &str) -> Vec<(String, ConanOptionValue)> {
     let lines: Vec<&str> = recipe.lines().collect();
-    let mut defaults: HashMap<String, ConanOptionValue> = HashMap::new();
+    let mut defaults: Vec<(String, ConanOptionValue)> = Vec::new();
     let mut in_triple: Option<&'static [u8]> = None;
     let mut i = 0;
 
@@ -1533,7 +1681,7 @@ fn parse_conan_default_options(recipe: &str) -> HashMap<String, ConanOptionValue
                             parse_python_option_literal(key_part),
                             parse_python_option_literal(val_part),
                         ) {
-                            defaults.insert(key, val);
+                            defaults.push((key, val));
                         }
                     }
                 }
@@ -1541,7 +1689,7 @@ fn parse_conan_default_options(recipe: &str) -> HashMap<String, ConanOptionValue
                 let (items, _) = collect_python_rhs_strings(&lines, i, rhs);
                 for item in items {
                     if let Some((key, val)) = parse_conan_kv_option(&item) {
-                        defaults.insert(key, val);
+                        defaults.push((key, val));
                     }
                 }
             }
@@ -1562,7 +1710,7 @@ fn parse_conan_default_options(recipe: &str) -> HashMap<String, ConanOptionValue
                         parse_python_option_literal(key_part),
                         parse_python_option_literal(rhs),
                     ) {
-                        defaults.insert(key, val);
+                        defaults.push((key, val));
                     }
                 }
             }
@@ -2122,8 +2270,20 @@ fn scan_line_for_self_requires(
 /// skipping branches that are provably false under the recipe's `default_options`, and ignoring
 /// comments, docstrings, `tool_requires` / `build_requires` / `test_requires`, component
 /// `cpp_info...requires`, and dynamic expressions such as f-strings.
+#[cfg(test)]
 fn parse_conan_recipe_requires(recipe: &str) -> Vec<(String, String)> {
-    let defaults = parse_conan_default_options(recipe);
+    parse_conan_recipe_requires_with_options(recipe, &HashMap::new())
+}
+
+fn parse_conan_recipe_requires_with_options(
+    recipe: &str,
+    overrides: &HashMap<String, ConanOptionValue>,
+) -> Vec<(String, String)> {
+    let mut defaults: HashMap<String, ConanOptionValue> =
+        parse_conan_default_options(recipe).into_iter().collect();
+    for (k, v) in overrides {
+        defaults.insert(k.clone(), v.clone());
+    }
     let lines: Vec<&str> = recipe.lines().collect();
     let mut deps: Vec<(String, String)> = Vec::new();
     let mut seen: HashSet<(String, String)> = HashSet::new();
@@ -2842,7 +3002,7 @@ class ComplexConan(ConanFile):
         let base = format!("http://{addr}/");
 
         // Transitive lookup populates cache; subsequent license lookup reuses it (2 HTTP requests total).
-        let transitive = resolve_conan_transitive_at(&base, "readline", "8.1.2");
+        let transitive = resolve_conan_transitive_at(&base, "readline", "8.1.2", &[]);
         assert_eq!(
             transitive,
             vec![("termcap".to_string(), "1.3.1".to_string())]
@@ -2876,5 +3036,159 @@ class ComplexConan(ConanFile):
 
         let _ = crate::http_stats::get(&format!("http://{addr}/__shutdown"));
         let _ = handle.join();
+    }
+
+    #[test]
+    fn test_conan_project_options_override_recipe_defaults() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let libcurl_recipe = r#"
+class LibcurlConan(ConanFile):
+    license = "curl"
+    default_options = {
+        "with_ssl": "openssl",
+        "with_zlib": True,
+    }
+    def requirements(self):
+        if self.options.with_ssl == "openssl":
+            self.requires("openssl/3.2.1")
+        elif self.options.with_ssl == "wolfssl":
+            self.requires("wolfssl/5.6.6")
+        if self.options.with_zlib:
+            self.requires("zlib/1.3.1")
+"#;
+
+        let handle = thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).is_err() {
+                    break;
+                }
+                loop {
+                    let mut line = String::new();
+                    match reader.read_line(&mut line) {
+                        Ok(0) => break,
+                        Ok(_) if line == "\r\n" || line == "\n" => break,
+                        Ok(_) => {}
+                        Err(_) => break,
+                    }
+                }
+                let path = req_line.split_whitespace().nth(1).unwrap_or("");
+                if path == "/__shutdown" {
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    break;
+                }
+
+                let (status, content_type, body) = match path {
+                    "/v2/conans/libcurl/8.6.0/_/_/latest" => (
+                        "200 OK",
+                        "application/json",
+                        r#"{"revision":"rev_libcurl"}"#,
+                    ),
+                    "/v2/conans/libcurl/8.6.0/_/_/revisions/rev_libcurl/files/conanfile.py" => {
+                        ("200 OK", "text/plain", libcurl_recipe)
+                    }
+                    "/v2/conans/wolfssl/5.6.6/_/_/latest" => (
+                        "200 OK",
+                        "application/json",
+                        r#"{"revision":"rev_wolfssl"}"#,
+                    ),
+                    "/v2/conans/wolfssl/5.6.6/_/_/revisions/rev_wolfssl/files/conanfile.py" => (
+                        "200 OK",
+                        "text/plain",
+                        "class WolfsslConan(ConanFile):\n    license = \"GPL-2.0-or-later\"\n",
+                    ),
+                    _ => ("404 Not Found", "text/plain", ""),
+                };
+
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.flush();
+            }
+        });
+
+        let base = format!("http://{addr}");
+
+        // conanfile.txt: libcurl/*:with_ssl=wolfssl switches openssl -> wolfssl.
+        let txt = "[requires]\nlibcurl/8.6.0\n\n[options]\nlibcurl/*:with_ssl=wolfssl\n";
+        let txt_opts = parse_conanfile_txt_options(txt);
+        assert_eq!(
+            resolve_conan_transitive_at(&base, "libcurl", "8.6.0", &txt_opts),
+            vec![
+                ("wolfssl".to_string(), "5.6.6".to_string()),
+                ("zlib".to_string(), "1.3.1".to_string()),
+            ]
+        );
+        assert_eq!(
+            fetch_license_from_conan_center_at(&base, "wolfssl", "5.6.6"),
+            "GPL-2.0-or-later"
+        );
+
+        // conanfile.py: default_options dict overrides recipe defaults.
+        let py = "class App(ConanFile):\n    default_options = {\"libcurl/*:with_ssl\": \"wolfssl\", \"libcurl/*:with_zlib\": False}\n";
+        let py_opts = parse_conanfile_py_options(py);
+        assert_eq!(
+            resolve_conan_transitive_at(&base, "libcurl", "8.6.0", &py_opts),
+            vec![("wolfssl".to_string(), "5.6.6".to_string())]
+        );
+
+        // Wildcard *:with_zlib=False disables zlib for every package.
+        let wildcard_opts = parse_conanfile_txt_options("[options]\n*:with_zlib=False\n");
+        assert_eq!(
+            resolve_conan_transitive_at(&base, "libcurl", "8.6.0", &wildcard_opts),
+            vec![("openssl".to_string(), "3.2.1".to_string())]
+        );
+
+        let _ = crate::http_stats::get(&format!("{base}/__shutdown"));
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn test_conan_project_options_last_match_wins() {
+        let txt = "[options]\nlibcurl/*:with_ssl=openssl\n*:with_ssl=wolfssl\n";
+        let opts = parse_conanfile_txt_options(txt);
+        let resolved = project_options_for_package(&opts, "libcurl", "8.6.0");
+        assert_eq!(
+            resolved.get("with_ssl"),
+            Some(&ConanOptionValue::Str("wolfssl".to_string()))
+        );
+    }
+
+    #[test]
+    fn test_conanfile_py_default_options_preserves_order() {
+        let py_wolfssl_last = r#"
+class App(ConanFile):
+    default_options = {"*:with_ssl": "openssl", "lib*/*:with_ssl": "wolfssl"}
+"#;
+        let opts = parse_conanfile_py_options(py_wolfssl_last);
+        let resolved = project_options_for_package(&opts, "libcurl", "8.6.0");
+        assert_eq!(
+            resolved.get("with_ssl"),
+            Some(&ConanOptionValue::Str("wolfssl".to_string()))
+        );
+
+        let py_openssl_last = r#"
+class App(ConanFile):
+    default_options = {"lib*/*:with_ssl": "wolfssl", "*:with_ssl": "openssl"}
+"#;
+        let opts = parse_conanfile_py_options(py_openssl_last);
+        let resolved = project_options_for_package(&opts, "libcurl", "8.6.0");
+        assert_eq!(
+            resolved.get("with_ssl"),
+            Some(&ConanOptionValue::Str("openssl".to_string()))
+        );
     }
 }
