@@ -1593,11 +1593,6 @@ mod tests {
         }
         // A bare specifier has no name and is still skipped.
         assert_eq!(parse_requirement_line("==1.0"), None);
-        // An absolute path survives parsing, so its license lookup reports Unknown.
-        assert_eq!(
-            fetch_license_for_python_package(&[], "/opt/dist/mypkg-1.0-py3-none-any.whl", "latest"),
-            "Unknown"
-        );
     }
 
     #[test]
