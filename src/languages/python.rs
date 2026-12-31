@@ -784,10 +784,6 @@ fn parse_requirement_line(line: &str) -> Option<(String, String)> {
         .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')))
         .unwrap_or(base_req.len());
     let name = &base_req[..name_end];
-    if name.is_empty() {
-        return None;
-    }
-
     let mut rest = base_req[name_end..].trim_start();
     // Skip extras such as the `[security]` in `requests[security]>=2.0`.
     if rest.starts_with('[') {
@@ -796,9 +792,14 @@ fn parse_requirement_line(line: &str) -> Option<(String, String)> {
         }
     }
 
-    // A URL or a path (`git+https://...`, `../pkg`) isn't a name with a specifier.
+    // A URL or a path (`git+https://...`, `../pkg`, `/opt/pkg.whl`) isn't a name
+    // with a specifier. Keep it whole so its license lookup still reports Unknown.
     if !rest.is_empty() && !rest.starts_with(['=', '<', '>', '!', '~', '@', '(', '#']) {
         return Some((base_req.to_string(), "latest".to_string()));
+    }
+
+    if name.is_empty() {
+        return None;
     }
 
     Some((name.to_string(), requirement_version(rest)))
@@ -1576,6 +1577,12 @@ mod tests {
             ),
             ("../mypkg", "../mypkg", "latest"),
             ("file:///opt/mypkg", "file:///opt/mypkg", "latest"),
+            (
+                "/opt/dist/mypkg-1.0-py3-none-any.whl",
+                "/opt/dist/mypkg-1.0-py3-none-any.whl",
+                "latest",
+            ),
+            ("${INSTALL_ROOT}/mypkg-1.0-py3-none-any.whl", "${INSTALL_ROOT}/mypkg-1.0-py3-none-any.whl", "latest"),
         ];
         for (line, name, version) in cases {
             assert_eq!(
@@ -1584,6 +1591,13 @@ mod tests {
                 "{line}"
             );
         }
+        // A bare specifier has no name and is still skipped.
+        assert_eq!(parse_requirement_line("==1.0"), None);
+        // An absolute path survives parsing, so its license lookup reports Unknown.
+        assert_eq!(
+            fetch_license_for_python_package(&[], "/opt/dist/mypkg-1.0-py3-none-any.whl", "latest"),
+            "Unknown"
+        );
     }
 
     #[test]
