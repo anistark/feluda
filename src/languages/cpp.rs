@@ -1629,20 +1629,10 @@ fn project_options_for_package(
     version: &str,
 ) -> HashMap<String, ConanOptionValue> {
     let mut result = HashMap::new();
-    // Apply wildcard-package patterns first so specific package rules always win.
-    for is_specific in [false, true] {
-        for entry in options {
-            let pkg_part = entry
-                .pattern
-                .split_once('/')
-                .map(|(p, _)| p)
-                .unwrap_or(&entry.pattern);
-            let entry_is_specific = !pkg_part.contains('*');
-            if entry_is_specific == is_specific
-                && conan_option_pattern_matches(&entry.pattern, package_name, version)
-            {
-                result.insert(entry.option.clone(), entry.value.clone());
-            }
+    // In Conan, options are applied in declaration order so the last matching rule wins.
+    for entry in options {
+        if conan_option_pattern_matches(&entry.pattern, package_name, version) {
+            result.insert(entry.option.clone(), entry.value.clone());
         }
     }
     result
@@ -1650,13 +1640,14 @@ fn project_options_for_package(
 
 /// Parse `default_options` from a Conan `conanfile.py` recipe read as plain text.
 ///
-/// Handles standard dict literals (`default_options = {"with_x": False, ...}`), legacy
-/// `"key=value"` tuples/lists/strings, and follow-up subscript overrides such as
-/// `default_options["fPIC"] = True`. Dynamic entries (such as dict comprehensions) are ignored so
-/// unknown options remain conservatively included.
-fn parse_conan_default_options(recipe: &str) -> HashMap<String, ConanOptionValue> {
+/// Returns entries in declaration order so callers that match wildcard patterns preserve Conan's
+/// last-match-wins semantics. Handles standard dict literals
+/// (`default_options = {"with_x": False, ...}`), legacy `"key=value"` tuples/lists/strings, and
+/// follow-up subscript overrides such as `default_options["fPIC"] = True`. Dynamic entries (such
+/// as dict comprehensions) are ignored so unknown options remain conservatively included.
+fn parse_conan_default_options(recipe: &str) -> Vec<(String, ConanOptionValue)> {
     let lines: Vec<&str> = recipe.lines().collect();
-    let mut defaults: HashMap<String, ConanOptionValue> = HashMap::new();
+    let mut defaults: Vec<(String, ConanOptionValue)> = Vec::new();
     let mut in_triple: Option<&'static [u8]> = None;
     let mut i = 0;
 
@@ -1690,7 +1681,7 @@ fn parse_conan_default_options(recipe: &str) -> HashMap<String, ConanOptionValue
                             parse_python_option_literal(key_part),
                             parse_python_option_literal(val_part),
                         ) {
-                            defaults.insert(key, val);
+                            defaults.push((key, val));
                         }
                     }
                 }
@@ -1698,7 +1689,7 @@ fn parse_conan_default_options(recipe: &str) -> HashMap<String, ConanOptionValue
                 let (items, _) = collect_python_rhs_strings(&lines, i, rhs);
                 for item in items {
                     if let Some((key, val)) = parse_conan_kv_option(&item) {
-                        defaults.insert(key, val);
+                        defaults.push((key, val));
                     }
                 }
             }
@@ -1719,7 +1710,7 @@ fn parse_conan_default_options(recipe: &str) -> HashMap<String, ConanOptionValue
                         parse_python_option_literal(key_part),
                         parse_python_option_literal(rhs),
                     ) {
-                        defaults.insert(key, val);
+                        defaults.push((key, val));
                     }
                 }
             }
@@ -2288,7 +2279,8 @@ fn parse_conan_recipe_requires_with_options(
     recipe: &str,
     overrides: &HashMap<String, ConanOptionValue>,
 ) -> Vec<(String, String)> {
-    let mut defaults = parse_conan_default_options(recipe);
+    let mut defaults: HashMap<String, ConanOptionValue> =
+        parse_conan_default_options(recipe).into_iter().collect();
     for (k, v) in overrides {
         defaults.insert(k.clone(), v.clone());
     }
@@ -3162,5 +3154,41 @@ class LibcurlConan(ConanFile):
 
         let _ = crate::http_stats::get(&format!("{base}/__shutdown"));
         let _ = handle.join();
+    }
+
+    #[test]
+    fn test_conan_project_options_last_match_wins() {
+        let txt = "[options]\nlibcurl/*:with_ssl=openssl\n*:with_ssl=wolfssl\n";
+        let opts = parse_conanfile_txt_options(txt);
+        let resolved = project_options_for_package(&opts, "libcurl", "8.6.0");
+        assert_eq!(
+            resolved.get("with_ssl"),
+            Some(&ConanOptionValue::Str("wolfssl".to_string()))
+        );
+    }
+
+    #[test]
+    fn test_conanfile_py_default_options_preserves_order() {
+        let py_wolfssl_last = r#"
+class App(ConanFile):
+    default_options = {"*:with_ssl": "openssl", "lib*/*:with_ssl": "wolfssl"}
+"#;
+        let opts = parse_conanfile_py_options(py_wolfssl_last);
+        let resolved = project_options_for_package(&opts, "libcurl", "8.6.0");
+        assert_eq!(
+            resolved.get("with_ssl"),
+            Some(&ConanOptionValue::Str("wolfssl".to_string()))
+        );
+
+        let py_openssl_last = r#"
+class App(ConanFile):
+    default_options = {"lib*/*:with_ssl": "wolfssl", "*:with_ssl": "openssl"}
+"#;
+        let opts = parse_conanfile_py_options(py_openssl_last);
+        let resolved = project_options_for_package(&opts, "libcurl", "8.6.0");
+        assert_eq!(
+            resolved.get("with_ssl"),
+            Some(&ConanOptionValue::Str("openssl".to_string()))
+        );
     }
 }
