@@ -1,5 +1,5 @@
 use crate::cli::with_spinner;
-use crate::debug::{log, log_debug, FeludaResult, LogLevel};
+use crate::debug::{log, log_debug, FeludaError, FeludaResult, LogLevel};
 use crate::licenses::{
     detect_project_license, is_license_compatible, read_license_text_in_dir, LicenseCompatibility,
     LicenseInfo,
@@ -142,7 +142,7 @@ fn show_cursor() {
 }
 
 /// Generate options
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GenerateOption {
     Notice,
     ThirdPartyLicenses,
@@ -197,8 +197,43 @@ pub fn file_exists(option: GenerateOption, path: &str) -> bool {
     exists
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum LineMenuChoice {
+    Select(GenerateOption),
+    Cancel,
+    Invalid,
+    Eof,
+}
+
+fn read_line_menu_choice<R: io::BufRead>(reader: &mut R) -> io::Result<LineMenuChoice> {
+    let mut input = String::new();
+    if reader.read_line(&mut input)? == 0 {
+        return Ok(LineMenuChoice::Eof);
+    }
+    let choice = input.trim().to_lowercase();
+    log(LogLevel::Info, &format!("User input: '{choice}'"));
+
+    Ok(match choice.as_str() {
+        "0" | "q" | "quit" | "exit" => LineMenuChoice::Cancel,
+        "1" => LineMenuChoice::Select(GenerateOption::Notice),
+        "2" => LineMenuChoice::Select(GenerateOption::ThirdPartyLicenses),
+        _ => LineMenuChoice::Invalid,
+    })
+}
+
+fn wait_for_enter_or_eof<R: io::BufRead>(reader: &mut R) -> io::Result<bool> {
+    let mut dummy = String::new();
+    Ok(reader.read_line(&mut dummy)? > 0)
+}
+
+fn eof_menu_error() -> FeludaError {
+    let message = "Input ended before a menu option was selected. Pass a choice on stdin (for example: `echo \"1\" | feluda generate`).";
+    eprintln!("{} {}", "❌".red(), message);
+    FeludaError::InvalidData(message.to_string())
+}
+
 /// Display interactive menu with real arrow key navigation
-pub fn show_interactive_menu(path: &str) -> Option<GenerateOption> {
+pub fn show_interactive_menu(path: &str) -> FeludaResult<Option<GenerateOption>> {
     let options = [GenerateOption::Notice, GenerateOption::ThirdPartyLicenses];
     let mut selected_index = 0;
     let raw_mode_available = enable_raw_mode().is_ok();
@@ -297,21 +332,21 @@ pub fn show_interactive_menu(path: &str) -> Option<GenerateOption> {
                             LogLevel::Info,
                             &format!("User selected option: {:?}", options[selected_index]),
                         );
-                        return Some(options[selected_index]);
+                        return Ok(Some(options[selected_index]));
                     } else {
                         println!("\n{}", "✋ Operation cancelled.".yellow());
-                        return None;
+                        return Ok(None);
                     }
                 }
                 Ok(KeyInput::Escape) => {
                     cleanup();
                     println!("\n{}", "✋ Operation cancelled.".yellow());
-                    return None;
+                    return Ok(None);
                 }
                 Ok(KeyInput::Char('1')) => {
                     cleanup();
                     log(LogLevel::Info, "User selected option 1 (NOTICE)");
-                    return Some(GenerateOption::Notice);
+                    return Ok(Some(GenerateOption::Notice));
                 }
                 Ok(KeyInput::Char('2')) => {
                     cleanup();
@@ -319,12 +354,12 @@ pub fn show_interactive_menu(path: &str) -> Option<GenerateOption> {
                         LogLevel::Info,
                         "User selected option 2 (THIRD_PARTY_LICENSES)",
                     );
-                    return Some(GenerateOption::ThirdPartyLicenses);
+                    return Ok(Some(GenerateOption::ThirdPartyLicenses));
                 }
                 Ok(KeyInput::Char('0')) => {
                     cleanup();
                     println!("\n{}", "✋ Operation cancelled.".yellow());
-                    return None;
+                    return Ok(None);
                 }
                 Ok(KeyInput::Char('h') | KeyInput::Char('?')) => {
                     // Show help
@@ -338,53 +373,54 @@ pub fn show_interactive_menu(path: &str) -> Option<GenerateOption> {
                     println!("  {} Cancel and exit", "q or Esc".red());
                     println!("  {} Show this help", "h or ?".blue());
                     println!("\nPress any key to continue...");
-                    let _ = read_key();
+                    if read_key().is_err() {
+                        cleanup();
+                        return Err(eof_menu_error());
+                    }
                 }
-                Ok(_) | Err(_) => {
+                Ok(_) => {
                     // Invalid key, continue loop
                     continue;
+                }
+                Err(_) => {
+                    cleanup();
+                    return Err(eof_menu_error());
                 }
             }
         } else {
             // Fallback to line-based input
-            let mut input = String::new();
-            match io::stdin().read_line(&mut input) {
-                Ok(_) => {
-                    let choice = input.trim().to_lowercase();
-                    log(LogLevel::Info, &format!("User input: '{choice}'"));
-
-                    match choice.as_str() {
-                        "0" => {
-                            println!("{}", "✋ Operation cancelled.".yellow());
-                            return None;
-                        }
-                        "1" => {
-                            log(LogLevel::Info, "User selected option 1 (NOTICE)");
-                            return Some(GenerateOption::Notice);
-                        }
-                        "2" => {
-                            log(
-                                LogLevel::Info,
-                                "User selected option 2 (THIRD_PARTY_LICENSES)",
-                            );
-                            return Some(GenerateOption::ThirdPartyLicenses);
-                        }
-                        "q" | "quit" | "exit" => {
-                            println!("{}", "✋ Operation cancelled.".yellow());
-                            return None;
-                        }
-                        _ => {
-                            println!("{} Invalid input. Please use 1, 2, 0, or q.", "❌".red());
-                            println!("Press Enter to continue...");
-                            let mut _dummy = String::new();
-                            let _ = io::stdin().read_line(&mut _dummy);
-                        }
+            let mut stdin_lock = io::stdin().lock();
+            match read_line_menu_choice(&mut stdin_lock) {
+                Ok(LineMenuChoice::Cancel) => {
+                    println!("{}", "✋ Operation cancelled.".yellow());
+                    return Ok(None);
+                }
+                Ok(LineMenuChoice::Select(GenerateOption::Notice)) => {
+                    log(LogLevel::Info, "User selected option 1 (NOTICE)");
+                    return Ok(Some(GenerateOption::Notice));
+                }
+                Ok(LineMenuChoice::Select(GenerateOption::ThirdPartyLicenses)) => {
+                    log(
+                        LogLevel::Info,
+                        "User selected option 2 (THIRD_PARTY_LICENSES)",
+                    );
+                    return Ok(Some(GenerateOption::ThirdPartyLicenses));
+                }
+                Ok(LineMenuChoice::Eof) => {
+                    return Err(eof_menu_error());
+                }
+                Ok(LineMenuChoice::Invalid) => {
+                    println!("{} Invalid input. Please use 1, 2, 0, or q.", "❌".red());
+                    println!("Press Enter to continue...");
+                    if !matches!(wait_for_enter_or_eof(&mut stdin_lock), Ok(true)) {
+                        return Err(eof_menu_error());
                     }
                 }
                 Err(_) => {
                     println!("{} Error reading input.", "❌".red());
-                    let mut _dummy = String::new();
-                    let _ = io::stdin().read_line(&mut _dummy);
+                    if !matches!(wait_for_enter_or_eof(&mut stdin_lock), Ok(true)) {
+                        return Err(eof_menu_error());
+                    }
                 }
             }
         }
@@ -1567,7 +1603,7 @@ pub fn handle_generate_command(
         format!("Found {} dependencies to process.", analyzed_data.len()).dimmed()
     );
 
-    match show_interactive_menu(&path) {
+    match show_interactive_menu(&path)? {
         Some(GenerateOption::Notice) => {
             generate_notice_file(&analyzed_data, &path);
         }
@@ -2057,6 +2093,41 @@ mod tests {
 
         // Not unwrapped: another test's scan can record a broken file in the shared list.
         let _ = handle_generate_command(path.to_string(), None, None);
+    }
+
+    #[test]
+    fn test_read_line_menu_choice_eof_and_options() {
+        let mut eof = io::Cursor::new("");
+        assert_eq!(
+            read_line_menu_choice(&mut eof).unwrap(),
+            LineMenuChoice::Eof
+        );
+
+        let mut notice = io::Cursor::new("1\n");
+        assert_eq!(
+            read_line_menu_choice(&mut notice).unwrap(),
+            LineMenuChoice::Select(GenerateOption::Notice)
+        );
+
+        let mut third_party = io::Cursor::new("2\n");
+        assert_eq!(
+            read_line_menu_choice(&mut third_party).unwrap(),
+            LineMenuChoice::Select(GenerateOption::ThirdPartyLicenses)
+        );
+
+        let mut cancel = io::Cursor::new("q\n");
+        assert_eq!(
+            read_line_menu_choice(&mut cancel).unwrap(),
+            LineMenuChoice::Cancel
+        );
+
+        let mut invalid = io::Cursor::new("x\n");
+        assert_eq!(
+            read_line_menu_choice(&mut invalid).unwrap(),
+            LineMenuChoice::Invalid
+        );
+        // After an invalid answer with no trailing newline/input, waiting hits EOF.
+        assert!(!wait_for_enter_or_eof(&mut invalid).unwrap());
     }
 
     #[test]
