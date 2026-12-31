@@ -202,17 +202,23 @@ fn resolve_cpp_dependencies(
     let mut depth_stats = HashMap::new();
 
     // Add direct dependencies first
+    let endpoint = if matches!(package_manager, CppPackageManager::Conan) {
+        Some(conan_endpoint())
+    } else {
+        None
+    };
+
+    let mut to_process: Vec<(String, String, u32)> = Vec::new();
     for (name, version) in direct_deps {
-        all_dependencies.push((name.clone(), version.clone()));
+        let resolved_version = match endpoint.as_deref() {
+            Some(base) => resolve_conan_version_at(base, name, version),
+            None => version.clone(),
+        };
+        all_dependencies.push((name.clone(), resolved_version.clone()));
         visited.insert(name.clone());
+        to_process.push((name.clone(), resolved_version, 0));
         *depth_stats.entry(0u32).or_insert(0) += 1;
     }
-
-    // Queue for BFS: (package_name, version, depth)
-    let mut to_process: Vec<(String, String, u32)> = direct_deps
-        .iter()
-        .map(|(name, version)| (name.clone(), version.clone(), 0))
-        .collect();
 
     while let Some((name, version, depth)) = to_process.pop() {
         if depth >= max_depth {
@@ -243,9 +249,13 @@ fn resolve_cpp_dependencies(
 
             for (dep_name, dep_version) in transitive_deps {
                 if !visited.contains(&dep_name) {
+                    let resolved_dep_version = match endpoint.as_deref() {
+                        Some(base) => resolve_conan_version_at(base, &dep_name, &dep_version),
+                        None => dep_version,
+                    };
                     visited.insert(dep_name.clone());
-                    all_dependencies.push((dep_name.clone(), dep_version.clone()));
-                    to_process.push((dep_name, dep_version, depth + 1));
+                    all_dependencies.push((dep_name.clone(), resolved_dep_version.clone()));
+                    to_process.push((dep_name, resolved_dep_version, depth + 1));
                     *depth_stats.entry(depth + 1).or_insert(0) += 1;
                 }
             }
@@ -353,9 +363,18 @@ fn resolve_conan_transitive_at(
     version: &str,
     project_options: &[ConanProjectOption],
 ) -> Vec<(String, String)> {
-    let overrides = project_options_for_package(project_options, package_name, version);
-    fetch_conan_recipe_at(base_url, package_name, version)
-        .map(|recipe| parse_conan_recipe_requires_with_options(&recipe, &overrides))
+    let resolved_version = resolve_conan_version_at(base_url, package_name, version);
+    let overrides = project_options_for_package(project_options, package_name, &resolved_version);
+    fetch_conan_recipe_at(base_url, package_name, &resolved_version)
+        .map(|recipe| {
+            parse_conan_recipe_requires_with_options(&recipe, &overrides)
+                .into_iter()
+                .map(|(dep_name, dep_ver)| {
+                    let resolved_dep = resolve_conan_version_at(base_url, &dep_name, &dep_ver);
+                    (dep_name, resolved_dep)
+                })
+                .collect()
+        })
         .unwrap_or_default()
 }
 
@@ -770,6 +789,7 @@ fn conan_endpoint() -> String {
 }
 
 type ConanRecipeCache = HashMap<(String, String, String), Option<String>>;
+type ConanVersionsCache = HashMap<(String, String), Option<Vec<String>>>;
 
 /// Process-wide cache of fetched `conanfile.py` recipes keyed by `(endpoint, name, version)`.
 ///
@@ -780,15 +800,369 @@ fn conan_recipe_cache() -> &'static Mutex<ConanRecipeCache> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn conan_versions_cache() -> &'static Mutex<ConanVersionsCache> {
+    static CACHE: OnceLock<Mutex<ConanVersionsCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 /// Clear cached Conan endpoint configuration and negative recipe lookups between `feluda watch`
 /// passes.
 pub(crate) fn reset_conan_caches() {
     if let Ok(mut cache) = conan_recipe_cache().lock() {
         cache.retain(|_, recipe| recipe.is_some());
     }
+    if let Ok(mut cache) = conan_versions_cache().lock() {
+        cache.retain(|_, versions| versions.is_some());
+    }
     if let Ok(mut endpoint) = conan_endpoint_cell().lock() {
         *endpoint = None;
     }
+}
+
+fn is_conan_version_range(version: &str) -> bool {
+    let trimmed = version.trim();
+    trimmed.starts_with('[') && trimmed.ends_with(']') && trimmed.len() >= 2
+}
+
+#[derive(Debug, Clone)]
+enum ConanVersionPart {
+    Num(u64),
+    Str(String),
+}
+
+impl ConanVersionPart {
+    fn parse(seg: &str) -> Self {
+        if !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit()) {
+            if let Ok(n) = seg.parse::<u64>() {
+                return Self::Num(n);
+            }
+        }
+        Self::Str(seg.to_string())
+    }
+
+    fn cmp_part(&self, other: &Self) -> std::cmp::Ordering {
+        match (self, other) {
+            (Self::Num(a), Self::Num(b)) => a.cmp(b),
+            (Self::Num(a), Self::Str(b)) => a.to_string().cmp(b),
+            (Self::Str(a), Self::Num(b)) => a.cmp(&b.to_string()),
+            (Self::Str(a), Self::Str(b)) => a.cmp(b),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ConanVersion {
+    parts: Vec<ConanVersionPart>,
+    prerelease: Option<Vec<String>>,
+}
+
+impl ConanVersion {
+    fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let main_part = trimmed.split('+').next().unwrap_or(trimmed);
+        let (core, pre) = match main_part.split_once('-') {
+            Some((c, p)) => (
+                c,
+                Some(
+                    p.split('.')
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect::<Vec<_>>(),
+                ),
+            ),
+            None => (main_part, None),
+        };
+        let mut parts = Vec::new();
+        for seg in core.split('.') {
+            if seg.is_empty() {
+                return None;
+            }
+            parts.push(ConanVersionPart::parse(seg));
+        }
+        if parts.is_empty() {
+            return None;
+        }
+        while matches!(parts.last(), Some(ConanVersionPart::Num(0))) {
+            parts.pop();
+        }
+        Some(Self {
+            parts,
+            prerelease: pre,
+        })
+    }
+
+    fn part_at(&self, idx: usize) -> ConanVersionPart {
+        self.parts
+            .get(idx)
+            .cloned()
+            .unwrap_or(ConanVersionPart::Num(0))
+    }
+
+    fn num_at(&self, idx: usize) -> u64 {
+        match self.parts.get(idx) {
+            Some(ConanVersionPart::Num(n)) => *n,
+            _ => 0,
+        }
+    }
+
+    fn is_prerelease(&self) -> bool {
+        self.prerelease.is_some()
+    }
+}
+
+impl PartialEq for ConanVersion {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == std::cmp::Ordering::Equal
+    }
+}
+
+impl Eq for ConanVersion {}
+
+impl Ord for ConanVersion {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        let max_len = self.parts.len().max(other.parts.len());
+        for idx in 0..max_len {
+            let ord = self.part_at(idx).cmp_part(&other.part_at(idx));
+            if ord != Ordering::Equal {
+                return ord;
+            }
+        }
+        match (&self.prerelease, &other.prerelease) {
+            (None, None) => Ordering::Equal,
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (Some(a), Some(b)) => {
+                for (x, y) in a.iter().zip(b.iter()) {
+                    let ord = match (x.parse::<u64>(), y.parse::<u64>()) {
+                        (Ok(xn), Ok(yn)) => xn.cmp(&yn),
+                        (Ok(_), Err(_)) => Ordering::Less,
+                        (Err(_), Ok(_)) => Ordering::Greater,
+                        (Err(_), Err(_)) => x.cmp(y),
+                    };
+                    if ord != Ordering::Equal {
+                        return ord;
+                    }
+                }
+                a.len().cmp(&b.len())
+            }
+        }
+    }
+}
+
+impl PartialOrd for ConanVersion {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn conan_version_matches_token(version: &ConanVersion, token: &str) -> bool {
+    let token = token.trim();
+    if token.is_empty() || token == "*" {
+        return true;
+    }
+    if let Some(rest) = token.strip_prefix(">=") {
+        return ConanVersion::parse(rest).is_some_and(|bound| version >= &bound);
+    }
+    if let Some(rest) = token.strip_prefix("<=") {
+        return ConanVersion::parse(rest).is_some_and(|bound| version <= &bound);
+    }
+    if let Some(rest) = token.strip_prefix('>') {
+        return ConanVersion::parse(rest).is_some_and(|bound| version > &bound);
+    }
+    if let Some(rest) = token.strip_prefix('<') {
+        return ConanVersion::parse(rest).is_some_and(|bound| version < &bound);
+    }
+    if let Some(rest) = token.strip_prefix('=') {
+        return ConanVersion::parse(rest).is_some_and(|bound| version == &bound);
+    }
+    if let Some(rest) = token.strip_prefix('^') {
+        let Some(bound) = ConanVersion::parse(rest) else {
+            return false;
+        };
+        if version < &bound {
+            return false;
+        }
+        let upper = if bound.num_at(0) > 0 {
+            ConanVersion {
+                parts: vec![ConanVersionPart::Num(bound.num_at(0) + 1)],
+                prerelease: None,
+            }
+        } else if bound.num_at(1) > 0 {
+            ConanVersion {
+                parts: vec![
+                    ConanVersionPart::Num(0),
+                    ConanVersionPart::Num(bound.num_at(1) + 1),
+                ],
+                prerelease: None,
+            }
+        } else {
+            ConanVersion {
+                parts: vec![
+                    ConanVersionPart::Num(0),
+                    ConanVersionPart::Num(0),
+                    ConanVersionPart::Num(bound.num_at(2) + 1),
+                ],
+                prerelease: None,
+            }
+        };
+        return version < &upper;
+    }
+    if let Some(rest) = token.strip_prefix('~') {
+        let Some(bound) = ConanVersion::parse(rest) else {
+            return false;
+        };
+        if version < &bound {
+            return false;
+        }
+        let seg_count = rest
+            .trim()
+            .split('+')
+            .next()
+            .unwrap_or(rest)
+            .split('-')
+            .next()
+            .unwrap_or(rest)
+            .split('.')
+            .count();
+        let upper = if seg_count == 1 {
+            ConanVersion {
+                parts: vec![ConanVersionPart::Num(bound.num_at(0) + 1)],
+                prerelease: None,
+            }
+        } else {
+            ConanVersion {
+                parts: vec![
+                    ConanVersionPart::Num(bound.num_at(0)),
+                    ConanVersionPart::Num(bound.num_at(1) + 1),
+                ],
+                prerelease: None,
+            }
+        };
+        return version < &upper;
+    }
+    // Support wildcard ranges such as `1.2.*`, `1.*`, `1.2.x`, `1.2.X`.
+    if let Some(prefix) = token
+        .strip_suffix(".*")
+        .or_else(|| token.strip_suffix(".x"))
+        .or_else(|| token.strip_suffix(".X"))
+    {
+        let Some(lower) = ConanVersion::parse(prefix) else {
+            return false;
+        };
+        let mut upper_parts: Vec<ConanVersionPart> = prefix
+            .split('.')
+            .filter(|s| !s.is_empty())
+            .map(ConanVersionPart::parse)
+            .collect();
+        match upper_parts.last_mut() {
+            Some(ConanVersionPart::Num(n)) => *n += 1,
+            _ => return false,
+        }
+        let upper = ConanVersion {
+            parts: upper_parts,
+            prerelease: None,
+        };
+        return version >= &lower && version < &upper;
+    }
+    ConanVersion::parse(token).is_some_and(|bound| version == &bound)
+}
+
+fn conan_version_matches_range(version: &str, range: &str) -> bool {
+    let Some(parsed) = ConanVersion::parse(version) else {
+        return false;
+    };
+    let inner = range
+        .trim()
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(range.trim());
+
+    let mut include_prerelease = false;
+    let mut parts = Vec::new();
+    for segment in inner.split(',') {
+        let seg = segment.trim();
+        if seg.eq_ignore_ascii_case("include_prerelease") {
+            include_prerelease = true;
+        } else if !seg.is_empty() {
+            parts.push(seg);
+        }
+    }
+    if parsed.is_prerelease() && !include_prerelease {
+        return false;
+    }
+    let expr = parts.join(" ");
+    if expr.trim().is_empty() {
+        return false;
+    }
+    expr.split("||").any(|or_branch| {
+        let tokens: Vec<&str> = or_branch.split_whitespace().collect();
+        !tokens.is_empty()
+            && tokens
+                .iter()
+                .all(|tok| conan_version_matches_token(&parsed, tok))
+    })
+}
+
+fn resolve_conan_range_from_versions(range: &str, versions: &[String]) -> Option<String> {
+    versions
+        .iter()
+        .filter(|ver| conan_version_matches_range(ver, range))
+        .filter_map(|ver| ConanVersion::parse(ver).map(|parsed| (parsed, ver.clone())))
+        .max_by(|(a, _), (b, _)| a.cmp(b))
+        .map(|(_, raw)| raw)
+}
+
+fn fetch_conan_versions_at(base_url: &str, package_name: &str) -> Option<Vec<String>> {
+    if !is_valid_conan_segment(package_name) {
+        return None;
+    }
+    let base = base_url.trim_end_matches('/');
+    let key = (base.to_string(), package_name.to_string());
+    if let Ok(cache) = conan_versions_cache().lock() {
+        if let Some(cached) = cache.get(&key) {
+            return cached.clone();
+        }
+    }
+
+    let url = format!("{base}/v2/conans/search?q={package_name}/*");
+    let versions = crate::http_stats::get(&url)
+        .ok()
+        .filter(|resp| resp.status().is_success())
+        .and_then(|resp| resp.json::<Value>().ok())
+        .and_then(|json| {
+            let results = json.get("results")?.as_array()?;
+            let mut found = Vec::new();
+            for item in results {
+                let Some(raw) = item.as_str() else {
+                    continue;
+                };
+                let stripped = raw.split(['@', '#']).next().unwrap_or(raw).trim();
+                if let Some((name, ver)) = stripped.split_once('/') {
+                    if name == package_name && is_valid_conan_segment(ver) {
+                        found.push(ver.to_string());
+                    }
+                }
+            }
+            Some(found)
+        });
+
+    if let Ok(mut cache) = conan_versions_cache().lock() {
+        cache.insert(key, versions.clone());
+    }
+    versions
+}
+
+fn resolve_conan_version_at(base_url: &str, package_name: &str, version: &str) -> String {
+    if !is_conan_version_range(version) {
+        return version.to_string();
+    }
+    fetch_conan_versions_at(base_url, package_name)
+        .and_then(|versions| resolve_conan_range_from_versions(version, &versions))
+        .unwrap_or_else(|| version.to_string())
 }
 
 /// Check that a single Conan URL path segment (package name, pinned version, or revision id)
@@ -2464,7 +2838,8 @@ pub(crate) fn fetch_license_from_conan_center(package_name: &str, version: &str)
 }
 
 fn fetch_license_from_conan_center_at(base_url: &str, package_name: &str, version: &str) -> String {
-    if let Some(license) = fetch_conan_recipe_at(base_url, package_name, version)
+    let resolved_version = resolve_conan_version_at(base_url, package_name, version);
+    if let Some(license) = fetch_conan_recipe_at(base_url, package_name, &resolved_version)
         .and_then(|recipe| parse_conan_recipe_licenses(&recipe))
     {
         return license;
@@ -3029,12 +3404,213 @@ class ComplexConan(ConanFile):
         // Invalid path segments never hit the network and fall back to Unknown.
         let hits_before_invalid = hits.load(Ordering::SeqCst);
         assert_eq!(
-            fetch_license_from_conan_center_at(&base, "zlib", "[>=1.2.11 <2]"),
+            fetch_license_from_conan_center_at(&base, "zlib", "../etc"),
             "Unknown license (conan: zlib)"
         );
         assert_eq!(hits.load(Ordering::SeqCst), hits_before_invalid);
 
         let _ = crate::http_stats::get(&format!("http://{addr}/__shutdown"));
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn test_conan_version_range_matching() {
+        let versions = vec![
+            "1.2.1".to_string(),
+            "1.2.9".to_string(),
+            "1.3.0".to_string(),
+            "1.4.9".to_string(),
+            "1.5.0".to_string(),
+            "1.5.8".to_string(),
+            "1.6.0".to_string(),
+            "2.2".to_string(),
+            "2.78.0".to_string(),
+            "2.80.1".to_string(),
+            "3.0.0".to_string(),
+            "8.0.0".to_string(),
+            "8.1.2".to_string(),
+            "8.2".to_string(),
+            "9.0".to_string(),
+            "11.5.0".to_string(),
+            "12.0.1".to_string(),
+            "13.2.0".to_string(),
+        ];
+        assert_eq!(
+            resolve_conan_range_from_versions("[>=8.1 <9]", &versions).as_deref(),
+            Some("8.2")
+        );
+        assert_eq!(
+            resolve_conan_range_from_versions("[^2.78]", &versions).as_deref(),
+            Some("2.80.1")
+        );
+        assert_eq!(
+            resolve_conan_range_from_versions("[~1.5]", &versions).as_deref(),
+            Some("1.5.8")
+        );
+        assert_eq!(
+            resolve_conan_range_from_versions("[>=11.1 <12.0 || >=12.1 <14]", &versions).as_deref(),
+            Some("13.2.0")
+        );
+        // Trailing zeros: 2.2 matches =2.2.0 and bare 2.2.0.
+        assert_eq!(
+            resolve_conan_range_from_versions("[=2.2.0]", &versions).as_deref(),
+            Some("2.2")
+        );
+        assert_eq!(
+            resolve_conan_range_from_versions("[2.2.0]", &versions).as_deref(),
+            Some("2.2")
+        );
+        // Wildcard range: 1.2.* matches 1.2.9 and excludes 1.3.0.
+        assert_eq!(
+            resolve_conan_range_from_versions("[1.2.*]", &versions).as_deref(),
+            Some("1.2.9")
+        );
+        assert_eq!(
+            resolve_conan_range_from_versions("[>=99.0]", &versions),
+            None
+        );
+
+        // Versions containing letters compare numerically for digits, lexicographically otherwise.
+        let openssl_versions = vec![
+            "1.1.1t".to_string(),
+            "1.1.1w".to_string(),
+            "3.0.12".to_string(),
+        ];
+        assert_eq!(
+            resolve_conan_range_from_versions("[>=1.1 <3]", &openssl_versions).as_deref(),
+            Some("1.1.1w")
+        );
+        let libjpeg_versions = vec!["9e".to_string(), "9f".to_string()];
+        assert_eq!(
+            resolve_conan_range_from_versions("[>=9e]", &libjpeg_versions).as_deref(),
+            Some("9f")
+        );
+        let cci_versions = vec![
+            "1.0.0".to_string(),
+            "99.0".to_string(),
+            "cci.20240101".to_string(),
+            "cci.20240501".to_string(),
+        ];
+        assert_eq!(
+            resolve_conan_range_from_versions("[>=cci.20240224]", &cci_versions).as_deref(),
+            Some("cci.20240501")
+        );
+        assert_eq!(
+            resolve_conan_range_from_versions("[>=99.0]", &cci_versions).as_deref(),
+            Some("cci.20240501")
+        );
+    }
+
+    #[test]
+    fn test_conan_version_range_stub_server_and_cache() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use std::thread;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let search_hits = Arc::new(AtomicUsize::new(0));
+        let search_hits_server = Arc::clone(&search_hits);
+
+        let handle = thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                if reader.read_line(&mut req_line).is_err() {
+                    break;
+                }
+                loop {
+                    let mut line = String::new();
+                    match reader.read_line(&mut line) {
+                        Ok(0) => break,
+                        Ok(_) if line == "\r\n" || line == "\n" => break,
+                        Ok(_) => {}
+                        Err(_) => break,
+                    }
+                }
+                let path = req_line.split_whitespace().nth(1).unwrap_or("");
+                if path == "/__shutdown" {
+                    let _ = write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    break;
+                }
+                if path.starts_with("/v2/conans/search?q=readline/") {
+                    search_hits_server.fetch_add(1, Ordering::SeqCst);
+                }
+
+                let (status, content_type, body) = match path {
+                    "/v2/conans/search?q=readline/*" => (
+                        "200 OK",
+                        "application/json",
+                        r#"{"results":["readline/8.0","readline/8.1.2","readline/8.2","readline/9.0"]}"#,
+                    ),
+                    "/v2/conans/search?q=termcap/*" => (
+                        "200 OK",
+                        "application/json",
+                        r#"{"results":["termcap/1.3.0","termcap/1.3.1"]}"#,
+                    ),
+                    "/v2/conans/readline/8.2/_/_/latest" => (
+                        "200 OK",
+                        "application/json",
+                        r#"{"revision":"rev_rl_82"}"#,
+                    ),
+                    "/v2/conans/readline/8.2/_/_/revisions/rev_rl_82/files/conanfile.py" => (
+                        "200 OK",
+                        "text/plain",
+                        "class Readline(ConanFile):\n    license = \"GPL-3.0-only\"\n    default_options = {\"with_termcap\": True}\n    def requirements(self):\n        if self.options.with_termcap:\n            self.requires(\"termcap/[>=1.3 <2]\")\n",
+                    ),
+                    _ => ("404 Not Found", "text/plain", ""),
+                };
+
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.flush();
+            }
+        });
+
+        let base = format!("http://{addr}");
+
+        // Direct range resolves to highest match (8.2) and transitive range resolves too.
+        assert_eq!(
+            resolve_conan_version_at(&base, "readline", "[>=8.1 <9]"),
+            "8.2"
+        );
+        assert_eq!(
+            fetch_license_from_conan_center_at(&base, "readline", "[>=8.1 <9]"),
+            "GPL-3.0-only"
+        );
+        assert_eq!(
+            resolve_conan_transitive_at(&base, "readline", "[>=8.1 <9]", &[]),
+            vec![("termcap".to_string(), "1.3.1".to_string())]
+        );
+        // Project option targeting the resolved version (readline/8.2) disables termcap.
+        let opts = parse_conanfile_txt_options("[options]\nreadline/8.2:with_termcap=False\n");
+        assert_eq!(
+            resolve_conan_transitive_at(&base, "readline", "[>=8.1 <9]", &opts),
+            Vec::<(String, String)>::new()
+        );
+        // Version search endpoint hit only ONCE for readline across all lookups.
+        assert_eq!(search_hits.load(Ordering::SeqCst), 1);
+
+        // Unmatched range preserves the range string and returns Unknown.
+        assert_eq!(
+            resolve_conan_version_at(&base, "readline", "[>=99.0]"),
+            "[>=99.0]"
+        );
+        assert_eq!(
+            fetch_license_from_conan_center_at(&base, "readline", "[>=99.0]"),
+            "Unknown license (conan: readline)"
+        );
+
+        let _ = crate::http_stats::get(&format!("{base}/__shutdown"));
         let _ = handle.join();
     }
 
