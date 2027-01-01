@@ -476,3 +476,45 @@ fn conan_computed_version_uses_the_version_that_a_range_resolves_to() {
         assert_eq!(entry["license"], license, "{name}");
     }
 }
+
+#[test]
+fn computed_versions_in_the_project_conanfile_py_are_reported() {
+    let stub = ConanStub::start();
+    let dir = tempfile::tempdir().expect("failed to create temp dir");
+    let home = dir.path().join("home");
+    let project = dir.path().join("conan-project");
+    fs::create_dir_all(&home).expect("failed to create home dir");
+    fs::create_dir_all(&project).expect("failed to create project dir");
+    fs::write(
+        project.join("conanfile.py"),
+        r#"from conan import ConanFile
+
+
+class App(ConanFile):
+    version = "1.3.0"
+
+    def requirements(self):
+        self.requires(f"oatpp/{self.version}")
+        self.requires(f"fmt/{FMT_VERSION}")
+        self.requires("magnum/{}".format(MAGNUM_VERSION))
+        self.requires("spdlog/1.14.1")
+"#,
+    )
+    .expect("failed to write conanfile.py");
+
+    let output = run_feluda(&home, &project, &stub, &[]);
+    let entries = parse_report(&output);
+
+    for (name, version, license) in [
+        ("oatpp", "1.3.0", "Apache-2.0"),
+        ("fmt", "Unknown", "Unknown license (conan: fmt)"),
+        ("magnum", "Unknown", "Unknown license (conan: magnum)"),
+        ("spdlog", "1.14.1", "MIT"),
+        ("bx", "1.18.0", "BSD-2-Clause"),
+    ] {
+        let entry = find_entry(&entries, name);
+        assert_eq!(entry["version"], version, "{name}");
+        assert_eq!(entry["license"], license, "{name}");
+    }
+    assert_eq!(entries.len(), 5, "unexpected report: {entries:#?}");
+}
