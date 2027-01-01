@@ -207,6 +207,8 @@ documents (recent pnpm releases put the lockfile of the pinned pnpm first) is re
 **Go workspaces** — point Feluda at the directory containing ``go.work``.
 Feluda parses the ``use`` directives, scans each member module, and merges
 the results.
+Modules listed under ``use`` are part of the project and are not reported
+as dependencies, regardless of the version another member requires.
 
 **Python uv workspaces** — point Feluda at the directory containing the root
 ``pyproject.toml`` with a ``[tool.uv.workspace]`` section. Feluda expands the
