@@ -543,7 +543,7 @@ fn parse_conanfile_txt(conanfile_path: &Path) -> Result<Vec<(String, String)>, S
             if let Some(slash_pos) = trimmed.find('/') {
                 let name = &trimmed[..slash_pos];
                 let version = &trimmed[slash_pos + 1..];
-                let clean_version = version.split('@').next().unwrap_or(version);
+                let clean_version = version.split(['@', '#']).next().unwrap_or(version).trim();
                 dependencies.push((name.to_string(), clean_version.to_string()));
             }
         }
@@ -589,7 +589,7 @@ fn parse_conanfile_py(conanfile_path: &Path) -> Result<Vec<(String, String)>, St
     let mut dependencies = Vec::new();
     for reference in references {
         if let Some((name, version)) = reference.as_str().split_once('/') {
-            let clean_version = version.split('@').next().unwrap_or(version);
+            let clean_version = version.split(['@', '#']).next().unwrap_or(version).trim();
             let dependency = (name.to_string(), clean_version.to_string());
             // A recipe can ask for the same package in more than one branch of an `if`.
             if !dependencies.contains(&dependency) {
@@ -3041,6 +3041,31 @@ cmake
             conanfile_py_dependencies(body),
             ["readline/8.1.2", "zlib/1.2.13", "fmt/10.2.1"]
         );
+    }
+
+    #[test]
+    fn test_parse_conan_project_strips_recipe_revision() {
+        let temp_dir = TempDir::new().unwrap();
+        let txt = temp_dir.path().join("conanfile.txt");
+        fs::write(
+            &txt,
+            "[requires]\nreadline/8.2#1234567890abcdef\nzlib/1.3.1@user/channel#abcdef\nfmt/10.2.1 # pinned\n",
+        )
+        .unwrap();
+        let expected = [("readline", "8.2"), ("zlib", "1.3.1"), ("fmt", "10.2.1")]
+            .map(|(name, version)| (name.to_string(), version.to_string()));
+        assert_eq!(parse_conanfile_txt(&txt).unwrap(), expected);
+
+        for body in [
+            "    requires = \"readline/8.2#1234567890abcdef\", \"zlib/1.3.1@user/channel#abcdef\"\n",
+            "    def requirements(self):\n        self.requires(\"readline/8.2#1234567890abcdef\")\n        self.requires(\"zlib/1.3.1@user/channel#abcdef\")\n",
+        ] {
+            assert_eq!(
+                conanfile_py_dependencies(body),
+                ["readline/8.2", "zlib/1.3.1"],
+                "{body}"
+            );
+        }
     }
 
     #[test]
