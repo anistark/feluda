@@ -273,10 +273,19 @@ fn resolve_go_workspace_dependencies(
         })
         .collect();
 
+    // Modules listed in go.work are part of the project, regardless of the version required.
+    let workspace_modules: HashSet<String> = use_dirs
+        .iter()
+        .filter_map(|rel_dir| read_go_module_name(&workspace_root.join(rel_dir).join("go.mod")))
+        .collect();
+
     // A module several members require is looked up once and listed under all of them.
     let mut members_of: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
     for (member_name, deps) in member_deps {
         for dep in deps {
+            if workspace_modules.contains(&dep.0) {
+                continue;
+            }
             members_of
                 .entry(dep)
                 .or_default()
@@ -1605,6 +1614,57 @@ use (
             read_go_module_name(&path),
             Some("github.com/example/svc".to_string())
         );
+    }
+
+    #[test]
+    fn test_workspace_members_are_not_reported_as_dependencies() {
+        for version in ["v0.0.0", "v1.2.3"] {
+            let temp = tempfile::TempDir::new().unwrap();
+            let root = temp.path();
+            for dir in ["app", "lib", "tools"] {
+                fs::create_dir_all(root.join(dir)).unwrap();
+            }
+            fs::write(
+                root.join("go.work"),
+                "go 1.21\n\nuse (\n\t./app\n\t./lib\n\t./tools\n)\n",
+            )
+            .unwrap();
+            fs::write(
+                root.join("app/go.mod"),
+                format!(
+                    "module example.com/app\n\ngo 1.21\n\nrequire (\n\texample.com/lib {version}\n\texample.com/lib/external v1.0.0\n\texample.com/shared v1.0.0\n)\n\nreplace example.com/lib => ../lib\n"
+                ),
+            )
+            .unwrap();
+            fs::write(
+                root.join("lib/go.mod"),
+                "module example.com/lib\n\ngo 1.21\n\nrequire (\n\tgithub.com/pkg/errors v0.9.1\n\texample.com/shared v1.0.0\n)\n",
+            )
+            .unwrap();
+            fs::write(
+                root.join("tools/go.mod"),
+                "module example.com/tools\n\ngo 1.21\n\nrequire (\n\texample.com/app v0.0.0\n\texample.com/alias v1.0.0\n\texample.com/tools v1.0.0\n)\n\nreplace example.com/alias => example.com/lib v1.2.3\n",
+            )
+            .unwrap();
+
+            let cfg = crate::config::FeludaConfig::default();
+            let members_of = resolve_go_workspace_dependencies(root, &cfg);
+            let expected = BTreeMap::from([
+                (
+                    ("example.com/lib/external".to_string(), "v1.0.0".to_string()),
+                    BTreeSet::from(["example.com/app".to_string()]),
+                ),
+                (
+                    ("example.com/shared".to_string(), "v1.0.0".to_string()),
+                    BTreeSet::from(["example.com/app".to_string(), "example.com/lib".to_string()]),
+                ),
+                (
+                    ("github.com/pkg/errors".to_string(), "v0.9.1".to_string()),
+                    BTreeSet::from(["example.com/lib".to_string()]),
+                ),
+            ]);
+            assert_eq!(members_of, expected, "member version {version}");
+        }
     }
 
     #[test]
