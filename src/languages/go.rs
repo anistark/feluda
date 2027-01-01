@@ -213,9 +213,15 @@ fn resolve_go_workspace_dependencies(
         return BTreeMap::new();
     }
 
+    // Modules listed in go.work are part of the project, regardless of the version required.
+    let workspace_modules: HashSet<String> = use_dirs
+        .iter()
+        .filter_map(|rel_dir| read_go_module_name(&workspace_root.join(rel_dir).join("go.mod")))
+        .collect();
+
     // In Go workspaces, a `replace` directive in any member's go.mod applies across the whole
     // workspace; collect them once and pass them to every member.
-    let member_replaces: Vec<GoReplace> = use_dirs
+    let mut member_replaces: Vec<GoReplace> = use_dirs
         .iter()
         .flat_map(|rel_dir| {
             let member_go_mod = workspace_root.join(rel_dir).join("go.mod");
@@ -224,6 +230,9 @@ fn resolve_go_workspace_dependencies(
                 .unwrap_or_default()
         })
         .collect();
+
+    // Go uses the workspace folder for its own members and ignores member go.mod replacements.
+    member_replaces.retain(|replace| !workspace_modules.contains(&replace.old_path));
 
     // Members resolve their graphs side by side; each is a `go mod graph` of its own.
     let member_deps: Vec<(String, Vec<(String, String)>)> = use_dirs
@@ -271,12 +280,6 @@ fn resolve_go_workspace_dependencies(
             );
             Some((member_name, deps))
         })
-        .collect();
-
-    // Modules listed in go.work are part of the project, regardless of the version required.
-    let workspace_modules: HashSet<String> = use_dirs
-        .iter()
-        .filter_map(|rel_dir| read_go_module_name(&workspace_root.join(rel_dir).join("go.mod")))
         .collect();
 
     // A module several members require is looked up once and listed under all of them.
@@ -386,7 +389,7 @@ pub fn parse_go_work_use_directives(content: &str) -> Vec<String> {
 pub fn read_go_module_name(go_mod_path: &std::path::Path) -> Option<String> {
     let content = fs::read_to_string(go_mod_path).ok()?;
     for line in content.lines() {
-        let line = line.trim();
+        let line = strip_go_line_comment(line).trim();
         if let Some(rest) = line.strip_prefix("module") {
             let name = rest.trim().trim_matches('"').to_string();
             if !name.is_empty() {
@@ -1614,6 +1617,60 @@ use (
             read_go_module_name(&path),
             Some("github.com/example/svc".to_string())
         );
+    }
+
+    #[test]
+    fn test_workspace_ignores_module_comments_and_replacements_of_members() {
+        for replacement in [
+            "replace example.com/lib => example.com/fork v1.0.0",
+            "replace example.com/lib v1.2.3 => example.com/fork v1.0.0",
+        ] {
+            let temp = tempfile::TempDir::new().unwrap();
+            let root = temp.path();
+            for dir in ["app", "lib"] {
+                fs::create_dir_all(root.join(dir)).unwrap();
+            }
+            fs::write(
+                root.join("go.work"),
+                "go 1.21\n\nuse (\n\t./app\n\t./lib\n)\n",
+            )
+            .unwrap();
+            fs::write(
+                root.join("app/go.mod"),
+                format!(
+                    "module \"example.com/app\" // application\n\ngo 1.21\n\nrequire (\n\texample.com/lib v1.2.3\n\texample.com/ext v1.0.0\n)\n\n{replacement}\nreplace example.com/ext => example.com/ext-fork v1.1.0\n"
+                ),
+            )
+            .unwrap();
+            fs::write(
+                root.join("lib/go.mod"),
+                "module example.com/lib // the library\n\ngo 1.21\n\nrequire example.com/shared v1.0.0\n",
+            )
+            .unwrap();
+
+            assert_eq!(
+                read_go_module_name(&root.join("app/go.mod")),
+                Some("example.com/app".to_string())
+            );
+            assert_eq!(
+                read_go_module_name(&root.join("lib/go.mod")),
+                Some("example.com/lib".to_string())
+            );
+
+            let cfg = crate::config::FeludaConfig::default();
+            let members_of = resolve_go_workspace_dependencies(root, &cfg);
+            let expected = BTreeMap::from([
+                (
+                    ("example.com/ext-fork".to_string(), "v1.1.0".to_string()),
+                    BTreeSet::from(["example.com/app".to_string()]),
+                ),
+                (
+                    ("example.com/shared".to_string(), "v1.0.0".to_string()),
+                    BTreeSet::from(["example.com/lib".to_string()]),
+                ),
+            ]);
+            assert_eq!(members_of, expected, "{replacement}");
+        }
     }
 
     #[test]
