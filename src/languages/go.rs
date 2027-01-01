@@ -63,8 +63,26 @@ pub fn analyze_go_licenses(
     licenses
 }
 
+/// A parsed `replace` directive from `go.mod` or `go.work`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GoReplace {
+    pub old_path: String,
+    pub old_version: Option<String>,
+    pub new_path: String,
+    pub new_version: Option<String>,
+}
+
 /// Every module a go.mod pulls in, direct and transitive, as `(name, version)`.
 fn resolve_go_mod_dependencies(go_mod_path: &str, config: &FeludaConfig) -> Vec<(String, String)> {
+    resolve_go_mod_dependencies_with_replaces(go_mod_path, config, None, &[])
+}
+
+fn resolve_go_mod_dependencies_with_replaces(
+    go_mod_path: &str,
+    config: &FeludaConfig,
+    workspace_mod_replaces: Option<&[GoReplace]>,
+    work_replaces: &[GoReplace],
+) -> Vec<(String, String)> {
     let content = match fs::read_to_string(go_mod_path) {
         Ok(content) => content,
         Err(err) => {
@@ -86,7 +104,15 @@ fn resolve_go_mod_dependencies(go_mod_path: &str, config: &FeludaConfig) -> Vec<
         LogLevel::Info,
         &format!("Using max dependency depth: {max_depth}"),
     );
-    resolve_go_dependencies(go_mod_path, &direct_dependencies, max_depth)
+    let deps = resolve_go_dependencies(go_mod_path, &direct_dependencies, max_depth);
+
+    match workspace_mod_replaces {
+        Some(mod_replaces) => apply_go_replaces(deps, mod_replaces, work_replaces),
+        None => {
+            let mod_replaces = parse_go_replaces(&content);
+            apply_go_replaces(deps, &mod_replaces, work_replaces)
+        }
+    }
 }
 
 /// Look up each module's license on the shared lookup pool, keeping the order of `deps`.
@@ -146,14 +172,10 @@ fn lookup_go_licenses(
     })
 }
 
-/// Analyze a Go workspace (go.work) by scanning each `use` directory's go.mod and
-/// attributing every dependency to the workspace member it belongs to. Deps shared by
-/// multiple members are listed under all of them.
-pub fn analyze_go_workspace_licenses(
+fn resolve_go_workspace_dependencies(
     workspace_root: &std::path::Path,
     config: &FeludaConfig,
-    no_local: bool,
-) -> Vec<LicenseInfo> {
+) -> BTreeMap<(String, String), BTreeSet<String>> {
     let go_work_path = workspace_root.join("go.work");
     log(
         LogLevel::Info,
@@ -167,14 +189,19 @@ pub fn analyze_go_workspace_licenses(
                 &format!("Failed to read go.work: {}", go_work_path.display()),
                 &err,
             );
-            return Vec::new();
+            return BTreeMap::new();
         }
     };
 
     let use_dirs = parse_go_work_use_directives(&content);
+    let work_replaces = parse_go_replaces(&content);
     log(
         LogLevel::Info,
-        &format!("go.work has {} use directives", use_dirs.len()),
+        &format!(
+            "go.work has {} use directives and {} replace directives",
+            use_dirs.len(),
+            work_replaces.len()
+        ),
     );
     log_debug("go.work use directives", &use_dirs);
 
@@ -183,8 +210,20 @@ pub fn analyze_go_workspace_licenses(
             LogLevel::Warn,
             "go.work has no use directives; nothing to scan",
         );
-        return Vec::new();
+        return BTreeMap::new();
     }
+
+    // In Go workspaces, a `replace` directive in any member's go.mod applies across the whole
+    // workspace; collect them once and pass them to every member.
+    let member_replaces: Vec<GoReplace> = use_dirs
+        .iter()
+        .flat_map(|rel_dir| {
+            let member_go_mod = workspace_root.join(rel_dir).join("go.mod");
+            fs::read_to_string(&member_go_mod)
+                .map(|c| parse_go_replaces(&c))
+                .unwrap_or_default()
+        })
+        .collect();
 
     // Members resolve their graphs side by side; each is a `go mod graph` of its own.
     let member_deps: Vec<(String, Vec<(String, String)>)> = use_dirs
@@ -220,7 +259,12 @@ pub fn analyze_go_workspace_licenses(
                 return None;
             };
 
-            let deps = resolve_go_mod_dependencies(member_path_str, config);
+            let deps = resolve_go_mod_dependencies_with_replaces(
+                member_path_str,
+                config,
+                Some(&member_replaces),
+                &work_replaces,
+            );
             log(
                 LogLevel::Info,
                 &format!("Member '{}' contributed {} deps", member_name, deps.len()),
@@ -238,6 +282,22 @@ pub fn analyze_go_workspace_licenses(
                 .or_default()
                 .insert(member_name.clone());
         }
+    }
+
+    members_of
+}
+
+/// Analyze a Go workspace (go.work) by scanning each `use` directory's go.mod and
+/// attributing every dependency to the workspace member it belongs to. Deps shared by
+/// multiple members are listed under all of them.
+pub fn analyze_go_workspace_licenses(
+    workspace_root: &std::path::Path,
+    config: &FeludaConfig,
+    no_local: bool,
+) -> Vec<LicenseInfo> {
+    let members_of = resolve_go_workspace_dependencies(workspace_root, config);
+    if members_of.is_empty() {
+        return Vec::new();
     }
 
     let known_licenses = match fetch_licenses_from_github() {
@@ -331,12 +391,234 @@ pub fn read_go_module_name(go_mod_path: &std::path::Path) -> Option<String> {
 fn strip_go_line_comments(content: &str) -> String {
     content
         .lines()
-        .map(|l| match l.find("//") {
-            Some(i) => &l[..i],
-            None => l,
-        })
+        .map(strip_go_line_comment)
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+fn strip_go_line_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut in_quotes = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if in_quotes => {
+                i += 2;
+                continue;
+            }
+            b'"' => in_quotes = !in_quotes,
+            b'/' if !in_quotes && i + 1 < bytes.len() && bytes[i + 1] == b'/' => {
+                return &line[..i];
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    line
+}
+
+fn split_go_tokens(text: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut chars = text.chars().peekable();
+    while let Some(&ch) = chars.peek() {
+        if ch.is_whitespace() {
+            chars.next();
+            continue;
+        }
+        if ch == '"' {
+            chars.next();
+            let mut token = String::new();
+            while let Some(c) = chars.next() {
+                if c == '\\' {
+                    if let Some(escaped) = chars.next() {
+                        token.push(escaped);
+                    }
+                } else if c == '"' {
+                    break;
+                } else {
+                    token.push(c);
+                }
+            }
+            tokens.push(token);
+        } else {
+            let mut token = String::new();
+            while let Some(&c) = chars.peek() {
+                if c.is_whitespace() {
+                    break;
+                }
+                token.push(c);
+                chars.next();
+            }
+            tokens.push(token);
+        }
+    }
+    tokens
+}
+
+fn parse_go_replace_spec(spec: &str) -> Option<GoReplace> {
+    let (lhs, rhs) = spec.split_once("=>")?;
+    let lhs_tokens = split_go_tokens(lhs);
+    let rhs_tokens = split_go_tokens(rhs);
+
+    let (old_path, old_version) = match lhs_tokens.as_slice() {
+        [path] => (path.clone(), None),
+        [path, version] => (path.clone(), Some(version.clone())),
+        _ => return None,
+    };
+
+    let (new_path, new_version) = match rhs_tokens.as_slice() {
+        [path] => (path.clone(), None),
+        [path, version] => (path.clone(), Some(version.clone())),
+        _ => return None,
+    };
+
+    Some(GoReplace {
+        old_path,
+        old_version,
+        new_path,
+        new_version,
+    })
+}
+
+/// Parse `replace (...)` blocks and single-line `replace ...` directives from `go.mod` or `go.work`.
+pub fn parse_go_replaces(content: &str) -> Vec<GoReplace> {
+    let mut replaces = Vec::new();
+    let mut in_block = false;
+
+    for raw in content.lines() {
+        let line = strip_go_line_comment(raw).trim();
+        if line.is_empty() {
+            continue;
+        }
+
+        if in_block {
+            if let Some(before_close) = line.strip_suffix(')') {
+                in_block = false;
+                let inner = before_close.trim();
+                if !inner.is_empty() {
+                    if let Some(r) = parse_go_replace_spec(inner) {
+                        replaces.push(r);
+                    }
+                }
+            } else if let Some(r) = parse_go_replace_spec(line) {
+                replaces.push(r);
+            }
+            continue;
+        }
+
+        let Some(rest) = line.strip_prefix("replace") else {
+            continue;
+        };
+        if !rest.is_empty() && !rest.starts_with(|c: char| c.is_whitespace() || c == '(') {
+            continue;
+        }
+        let rest = rest.trim();
+        if let Some(after_open) = rest.strip_prefix('(') {
+            let after_open = after_open.trim();
+            if let Some(before_close) = after_open.strip_suffix(')') {
+                let inner = before_close.trim();
+                if !inner.is_empty() {
+                    if let Some(r) = parse_go_replace_spec(inner) {
+                        replaces.push(r);
+                    }
+                }
+            } else {
+                in_block = true;
+                if !after_open.is_empty() {
+                    if let Some(r) = parse_go_replace_spec(after_open) {
+                        replaces.push(r);
+                    }
+                }
+            }
+        } else if let Some(r) = parse_go_replace_spec(rest) {
+            replaces.push(r);
+        }
+    }
+
+    replaces
+}
+
+fn is_go_directory_replacement(path: &str) -> bool {
+    path.starts_with('.')
+        || path.starts_with('/')
+        || path.starts_with('\\')
+        || path
+            .as_bytes()
+            .get(1..3)
+            .is_some_and(|drive| drive == b":\\" || drive == b":/")
+}
+
+struct GoReplaceIndex {
+    exact: HashMap<(String, String), Option<(String, String)>>,
+    any_version: HashMap<String, Option<(String, String)>>,
+}
+
+impl GoReplaceIndex {
+    fn from_replaces(replaces: &[GoReplace]) -> Self {
+        let mut exact = HashMap::new();
+        let mut any_version = HashMap::new();
+
+        for r in replaces {
+            let target = match &r.new_version {
+                Some(ver) if !is_go_directory_replacement(&r.new_path) => {
+                    Some((r.new_path.clone(), ver.clone()))
+                }
+                _ => None,
+            };
+            match &r.old_version {
+                Some(old_ver) => {
+                    exact.insert((r.old_path.clone(), old_ver.clone()), target);
+                }
+                None => {
+                    any_version.insert(r.old_path.clone(), target);
+                }
+            }
+        }
+
+        Self { exact, any_version }
+    }
+
+    fn lookup(&self, name: &str, version: &str) -> Option<&Option<(String, String)>> {
+        self.exact
+            .get(&(name.to_string(), version.to_string()))
+            .or_else(|| self.any_version.get(name))
+    }
+}
+
+/// Apply Go `replace` directives from `go.mod` files with `go.work` overrides taking precedence.
+///
+/// A module replacement takes over the coordinates; a directory replacement leaves the original
+/// module and version intact. Any matching rule in `work_replaces` (`go.work`) wins over
+/// `mod_replaces` (`go.mod`), even when the `go.mod` rule specifies an exact version and the
+/// `go.work` rule is version-agnostic. Within each layer, version-specific replacements take
+/// precedence over version-agnostic ones.
+pub fn apply_go_replaces(
+    deps: Vec<(String, String)>,
+    mod_replaces: &[GoReplace],
+    work_replaces: &[GoReplace],
+) -> Vec<(String, String)> {
+    if mod_replaces.is_empty() && work_replaces.is_empty() {
+        return deps;
+    }
+
+    let work = GoReplaceIndex::from_replaces(work_replaces);
+    let mods = GoReplaceIndex::from_replaces(mod_replaces);
+
+    let mut seen = HashSet::new();
+    let mut result = Vec::with_capacity(deps.len());
+    for (name, version) in deps {
+        let replacement = work
+            .lookup(&name, &version)
+            .or_else(|| mods.lookup(&name, &version));
+        let resolved = match replacement {
+            Some(Some((new_name, new_ver))) => (new_name.clone(), new_ver.clone()),
+            _ => (name, version),
+        };
+        if seen.insert(resolved.clone()) {
+            result.push(resolved);
+        }
+    }
+    result
 }
 
 /// Parse Go dependencies from go.mod content
@@ -1332,5 +1614,220 @@ use (
         let cfg = crate::config::FeludaConfig::default();
         let result = analyze_go_workspace_licenses(temp.path(), &cfg, false);
         assert!(result.is_empty());
+    }
+
+    #[test]
+    fn test_parse_and_apply_go_replaces() {
+        let content = r#"
+module example.com/app
+
+go 1.21
+
+require (
+    github.com/pkg/errors v0.9.1
+    golang.org/x/tools v0.53.0
+    example.com/pinned v1.0.0
+    example.com/local v0.1.0
+)
+
+replace github.com/pkg/errors => github.com/juju/errors v1.0.0
+
+replace (
+    golang.org/x/tools => golang.org/x/tools v0.35.0 // downgrade
+    example.com/pinned v1.0.0 => example.com/fork v2.0.0
+    example.com/local => ./local/pkg
+)
+"#;
+        let replaces = parse_go_replaces(content);
+        assert_eq!(replaces.len(), 4);
+
+        let deps = vec![
+            ("github.com/pkg/errors".into(), "v0.9.1".into()),
+            ("golang.org/x/tools".into(), "v0.53.0".into()),
+            ("example.com/pinned".into(), "v1.0.0".into()),
+            ("example.com/pinned".into(), "v1.1.0".into()),
+            ("example.com/local".into(), "v0.1.0".into()),
+        ];
+
+        let applied = apply_go_replaces(deps, &replaces, &[]);
+        assert_eq!(
+            applied,
+            vec![
+                ("github.com/juju/errors".to_string(), "v1.0.0".to_string()),
+                ("golang.org/x/tools".to_string(), "v0.35.0".to_string()),
+                ("example.com/fork".to_string(), "v2.0.0".to_string()),
+                ("example.com/pinned".to_string(), "v1.1.0".to_string()),
+                ("example.com/local".to_string(), "v0.1.0".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_go_work_replace_overrides_versioned_go_mod_replace() {
+        let member_mod = r#"
+module example.com/svc
+
+go 1.21
+
+require github.com/pkg/errors v0.9.1
+
+replace github.com/pkg/errors v0.9.1 => github.com/pkg/errors v0.8.0
+"#;
+        let go_work = r#"
+go 1.21
+
+use ./svc
+
+replace (
+    github.com/pkg/errors => github.com/juju/errors v1.0.0
+)
+"#;
+        let mod_replaces = parse_go_replaces(member_mod);
+        let work_replaces = parse_go_replaces(go_work);
+
+        let applied = apply_go_replaces(
+            vec![("github.com/pkg/errors".into(), "v0.9.1".into())],
+            &mod_replaces,
+            &work_replaces,
+        );
+        assert_eq!(
+            applied,
+            vec![("github.com/juju/errors".to_string(), "v1.0.0".to_string())]
+        );
+    }
+
+    #[test]
+    fn test_workspace_member_replace_applies_to_all_members() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let dir_a = temp.path().join("a");
+        let dir_b = temp.path().join("b");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+
+        std::fs::write(
+            temp.path().join("go.work"),
+            "go 1.21\n\nuse (\n\t./a\n\t./b\n)\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir_a.join("go.mod"),
+            r#"module example.invalid/a
+
+go 1.21
+
+require example.invalid/orig v0.9.1
+
+replace example.invalid/orig => example.invalid/fork v1.0.0
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir_b.join("go.mod"),
+            r#"module example.invalid/b
+
+go 1.21
+
+require example.invalid/orig v0.9.1
+"#,
+        )
+        .unwrap();
+
+        let cfg = crate::config::FeludaConfig::default();
+        let members_of = resolve_go_workspace_dependencies(temp.path(), &cfg);
+
+        assert!(
+            !members_of.contains_key(&("example.invalid/orig".to_string(), "v0.9.1".to_string()))
+        );
+        let members = members_of
+            .get(&("example.invalid/fork".to_string(), "v1.0.0".to_string()))
+            .expect("replacement should be present across workspace");
+        assert_eq!(
+            members,
+            &BTreeSet::from([
+                "example.invalid/a".to_string(),
+                "example.invalid/b".to_string(),
+            ])
+        );
+    }
+
+    #[test]
+    fn test_workspace_go_work_replace_beats_versioned_member_replace() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let dir_a = temp.path().join("a");
+        std::fs::create_dir_all(&dir_a).unwrap();
+
+        std::fs::write(
+            temp.path().join("go.work"),
+            r#"go 1.21
+
+use ./a
+
+replace example.invalid/orig => example.invalid/work-fork v1.0.0
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir_a.join("go.mod"),
+            r#"module example.invalid/a
+
+go 1.21
+
+require example.invalid/orig v0.9.1
+
+replace example.invalid/orig v0.9.1 => example.invalid/orig v0.8.0
+"#,
+        )
+        .unwrap();
+
+        let cfg = crate::config::FeludaConfig::default();
+        let members_of = resolve_go_workspace_dependencies(temp.path(), &cfg);
+
+        assert!(
+            !members_of.contains_key(&("example.invalid/orig".to_string(), "v0.8.0".to_string()))
+        );
+        let members = members_of
+            .get(&(
+                "example.invalid/work-fork".to_string(),
+                "v1.0.0".to_string(),
+            ))
+            .expect("go.work replace should win over versioned go.mod replace");
+        assert_eq!(members, &BTreeSet::from(["example.invalid/a".to_string()]));
+    }
+
+    #[test]
+    fn test_resolve_go_mod_dependencies_applies_replace_without_go_graph() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let go_mod = temp.path().join("go.mod");
+        std::fs::write(
+            &go_mod,
+            r#"module example.invalid/app
+
+go 1.21
+
+require example.invalid/orig v0.9.1
+
+replace example.invalid/orig => example.invalid/fork v1.0.0
+"#,
+        )
+        .unwrap();
+
+        let cfg = crate::config::FeludaConfig::default();
+        let deps = resolve_go_mod_dependencies(go_mod.to_str().unwrap(), &cfg);
+        assert_eq!(
+            deps,
+            vec![("example.invalid/fork".to_string(), "v1.0.0".to_string())]
+        );
+    }
+
+    #[test]
+    fn test_apply_go_replaces_on_go_mod_graph_output() {
+        let graph_output = "example.com/app github.com/pkg/errors@v0.9.1\n";
+        let replaces =
+            parse_go_replaces("replace github.com/pkg/errors => github.com/juju/errors v1.0.0\n");
+        let deps = apply_go_replaces(parse_go_mod_graph_output(graph_output, 5), &replaces, &[]);
+        assert_eq!(
+            deps,
+            vec![("github.com/juju/errors".to_string(), "v1.0.0".to_string())]
+        );
     }
 }
