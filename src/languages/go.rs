@@ -2,7 +2,7 @@ use rayon::prelude::*;
 use regex::Regex;
 use reqwest::blocking::Client;
 use serde::Deserialize;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -834,20 +834,22 @@ fn parse_go_mod_graph_output(output: &str, max_depth: u32) -> Vec<(String, Strin
         }
     }
 
-    let root_modules: Vec<_> = roots.difference(&destinations).collect();
+    let mut root_modules: Vec<_> = roots.difference(&destinations).collect();
+    root_modules.sort_unstable();
 
-    // Calculate depths using BFS from root modules
-    let mut queue = Vec::new();
+    // Traverse breadth-first across all roots so the first visit is at the shortest depth.
+    // A longer path must not mark a module visited before its shorter path is explored.
+    let mut queue = VecDeque::new();
     let mut visited = HashSet::new();
 
     for root in root_modules {
-        queue.push((root.clone(), 0u32));
+        queue.push_back((root.clone(), 0u32));
         depth_map.insert(root.clone(), 0);
     }
 
     let mut depth_stats = HashMap::new();
 
-    while let Some((current, depth)) = queue.pop() {
+    while let Some((current, depth)) = queue.pop_front() {
         if visited.contains(&current) || depth >= max_depth {
             if depth >= max_depth {
                 log(
@@ -868,7 +870,7 @@ fn parse_go_mod_graph_output(output: &str, max_depth: u32) -> Vec<(String, Strin
         if let Some(children) = edges.get(&current) {
             for child in children {
                 if !visited.contains(child) && depth + 1 < max_depth {
-                    queue.push((child.clone(), depth + 1));
+                    queue.push_back((child.clone(), depth + 1));
                 }
             }
         }
@@ -1481,6 +1483,61 @@ github.com/level2@v1.0.0 github.com/level3@v1.0.0"#;
         assert!(dep_names.contains(&"github.com/level2".to_string()));
         // level3 is at depth 3, should not be included with max_depth 3 (since we check depth >= max_depth)
         assert!(!dep_names.contains(&"github.com/level3".to_string()));
+    }
+
+    #[test]
+    fn test_parse_go_mod_graph_output_uses_shortest_path() {
+        // The longer app -> b -> a path must not prevent discovery via app -> a -> c.
+        let graph_output = "\
+example.com/app example.com/a@v1.0.0
+example.com/app example.com/b@v1.0.0
+example.com/a@v1.0.0 example.com/c@v1.0.0
+example.com/b@v1.0.0 example.com/a@v1.0.0
+example.com/c@v1.0.0 example.com/d@v1.0.0
+example.com/d@v1.0.0 example.com/e@v1.0.0
+";
+        let deps = parse_go_mod_graph_output(graph_output, 3);
+        assert_eq!(
+            deps,
+            ["example.com/a", "example.com/b", "example.com/c"]
+                .map(|name| (name.to_string(), "v1.0.0".to_string()))
+        );
+
+        // Visiting edges in the opposite order must give the same set and ordering.
+        let reversed = graph_output.lines().rev().collect::<Vec<_>>().join("\n");
+        assert_eq!(parse_go_mod_graph_output(&reversed, 3), deps);
+    }
+
+    #[test]
+    fn test_parse_go_mod_graph_output_is_deterministic_across_workspace_roots() {
+        // Each workspace member reaches one shared dependency directly and the other
+        // through a longer path. Both shortest paths must leave room to visit its child.
+        let graph_output = "\
+example.com/api example.com/a@v1.0.0
+example.com/api example.com/bridge-api@v1.0.0
+example.com/worker example.com/b@v1.0.0
+example.com/worker example.com/bridge-worker@v1.0.0
+example.com/bridge-api@v1.0.0 example.com/b@v1.0.0
+example.com/bridge-worker@v1.0.0 example.com/a@v1.0.0
+example.com/a@v1.0.0 example.com/child-a@v1.0.0
+example.com/b@v1.0.0 example.com/child-b@v1.0.0
+example.com/child-a@v1.0.0 example.com/out-of-depth@v1.0.0
+";
+        let expected = [
+            "example.com/a",
+            "example.com/b",
+            "example.com/bridge-api",
+            "example.com/bridge-worker",
+            "example.com/child-a",
+            "example.com/child-b",
+        ]
+        .map(|name| (name.to_string(), "v1.0.0".to_string()));
+        let reversed = graph_output.lines().rev().collect::<Vec<_>>().join("\n");
+        for graph in [graph_output, reversed.as_str()] {
+            for _ in 0..8 {
+                assert_eq!(parse_go_mod_graph_output(graph, 3), expected);
+            }
+        }
     }
 
     #[test]
