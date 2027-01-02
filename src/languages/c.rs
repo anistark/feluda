@@ -1,6 +1,6 @@
 use rayon::prelude::*;
 use regex::Regex;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::Path;
 use std::process::Command;
@@ -133,6 +133,16 @@ fn resolve_c_dependencies(
     direct_deps: &[(String, String)],
     max_depth: u32,
 ) -> Vec<(String, String)> {
+    resolve_c_dependencies_using(direct_deps, max_depth, resolve_c_transitive_deps)
+}
+
+/// [`resolve_c_dependencies`] with pkg-config replaced by `resolve_children`, so a test needs no
+/// package installed and no network.
+fn resolve_c_dependencies_using(
+    direct_deps: &[(String, String)],
+    max_depth: u32,
+    resolve_children: impl Fn(&str, &str) -> Result<Vec<(String, String)>, String>,
+) -> Vec<(String, String)> {
     log(
         LogLevel::Info,
         &format!("Resolving C dependencies (including transitive up to depth {max_depth})"),
@@ -149,13 +159,15 @@ fn resolve_c_dependencies(
         *depth_stats.entry(0u32).or_insert(0) += 1;
     }
 
-    // Queue for BFS: (package_name, version, depth)
-    let mut to_process: Vec<(String, String, u32)> = direct_deps
+    // Queue for BFS: (package_name, version, depth). FIFO, so a package is looked at its
+    // shortest distance from a direct dependency: a long path must not mark it visited before
+    // its short one is walked, which left what it needs out when it sat at `max_depth`.
+    let mut to_process: VecDeque<(String, String, u32)> = direct_deps
         .iter()
         .map(|(name, version)| (name.clone(), version.clone(), 0))
         .collect();
 
-    while let Some((name, version, depth)) = to_process.pop() {
+    while let Some((name, version, depth)) = to_process.pop_front() {
         if depth >= max_depth {
             log(
                 LogLevel::Trace,
@@ -169,7 +181,7 @@ fn resolve_c_dependencies(
             &format!("Resolving transitive dependencies for: {name} (depth {depth})"),
         );
 
-        if let Ok(transitive_deps) = resolve_c_transitive_deps(&name, &version) {
+        if let Ok(transitive_deps) = resolve_children(&name, &version) {
             log(
                 LogLevel::Trace,
                 &format!(
@@ -184,7 +196,7 @@ fn resolve_c_dependencies(
                 if !visited.contains(&dep_name) {
                     visited.insert(dep_name.clone());
                     all_dependencies.push((dep_name.clone(), dep_version.clone()));
-                    to_process.push((dep_name, dep_version, depth + 1));
+                    to_process.push_back((dep_name, dep_version, depth + 1));
                     *depth_stats.entry(depth + 1).or_insert(0) += 1;
                 }
             }
@@ -698,5 +710,50 @@ link:
         let dependencies = detect_c_dependencies(manifest.to_str().unwrap(), &config);
 
         assert!(dependencies.is_empty());
+    }
+
+    #[test]
+    fn resolve_c_dependencies_visits_each_package_at_its_shortest_depth() {
+        // The graph from #385: fp needs fx, fq needs fr, fr needs fx, fx needs fy. A stack walked
+        // fq -> fr -> fx before fp -> fx, so fx was marked visited at the depth limit and fy was
+        // never reported, which let a restrictive license there pass `--fail-on-restrictive`.
+        let graph: [(&str, &[&str]); 5] = [
+            ("fp", &["fx"]),
+            ("fq", &["fr"]),
+            ("fr", &["fx"]),
+            ("fx", &["fy"]),
+            ("fy", &[]),
+        ];
+        let resolve_children =
+            |name: &str, _version: &str| -> Result<Vec<(String, String)>, String> {
+                Ok(graph
+                    .iter()
+                    .find(|(package, _)| *package == name)
+                    .map(|(_, children)| {
+                        children
+                            .iter()
+                            .map(|child| ((*child).to_string(), "1.0".to_string()))
+                            .collect()
+                    })
+                    .unwrap_or_default())
+            };
+
+        for direct in [
+            vec![
+                ("fp".to_string(), "1.0".to_string()),
+                ("fq".to_string(), "1.0".to_string()),
+            ],
+            vec![
+                ("fq".to_string(), "1.0".to_string()),
+                ("fp".to_string(), "1.0".to_string()),
+            ],
+        ] {
+            let mut names: Vec<String> = resolve_c_dependencies_using(&direct, 2, resolve_children)
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect();
+            names.sort();
+            assert_eq!(names, ["fp", "fq", "fr", "fx", "fy"]);
+        }
     }
 }

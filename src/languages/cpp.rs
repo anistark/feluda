@@ -1,7 +1,7 @@
 use rayon::prelude::*;
 use regex::Regex;
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -185,42 +185,61 @@ fn resolve_cpp_dependencies(
     package_manager: CppPackageManager,
     max_depth: u32,
 ) -> Vec<(String, String)> {
-    log(
-        LogLevel::Info,
-        &format!("Resolving C++ dependencies (including transitive up to depth {max_depth})"),
-    );
-
     let conan_project_options = if matches!(package_manager, CppPackageManager::Conan) {
         let project_dir = Path::new(project_path).parent().unwrap_or(Path::new("."));
         parse_project_conan_options(project_dir)
     } else {
         Vec::new()
     };
+    let endpoint = if matches!(package_manager, CppPackageManager::Conan) {
+        Some(conan_endpoint())
+    } else {
+        None
+    };
+    let resolve_version = |name: &str, version: &str| -> String {
+        match endpoint.as_deref() {
+            Some(base) => resolve_conan_version_at(base, name, version),
+            None => version.to_string(),
+        }
+    };
+    let resolve_children = |name: &str, version: &str| -> Result<Vec<(String, String)>, String> {
+        resolve_cpp_transitive_deps(name, version, &package_manager, &conan_project_options)
+    };
+
+    resolve_cpp_dependencies_using(direct_deps, max_depth, resolve_version, resolve_children)
+}
+
+/// [`resolve_cpp_dependencies`] with the registry and the project's options already settled, so a
+/// test can walk a graph of its own with no package manager, registry or network.
+fn resolve_cpp_dependencies_using(
+    direct_deps: &[(String, String)],
+    max_depth: u32,
+    resolve_version: impl Fn(&str, &str) -> String,
+    resolve_children: impl Fn(&str, &str) -> Result<Vec<(String, String)>, String>,
+) -> Vec<(String, String)> {
+    log(
+        LogLevel::Info,
+        &format!("Resolving C++ dependencies (including transitive up to depth {max_depth})"),
+    );
 
     let mut all_dependencies = Vec::new();
     let mut visited = HashSet::new();
     let mut depth_stats = HashMap::new();
 
     // Add direct dependencies first
-    let endpoint = if matches!(package_manager, CppPackageManager::Conan) {
-        Some(conan_endpoint())
-    } else {
-        None
-    };
-
-    let mut to_process: Vec<(String, String, u32)> = Vec::new();
+    // FIFO, so a package is looked at its shortest distance from a direct dependency: a long path
+    // must not mark it visited before its short one is walked, which left what it needs out when it
+    // sat at `max_depth`.
+    let mut to_process: VecDeque<(String, String, u32)> = VecDeque::new();
     for (name, version) in direct_deps {
-        let resolved_version = match endpoint.as_deref() {
-            Some(base) => resolve_conan_version_at(base, name, version),
-            None => version.clone(),
-        };
+        let resolved_version = resolve_version(name, version);
         all_dependencies.push((name.clone(), resolved_version.clone()));
         visited.insert(name.clone());
-        to_process.push((name.clone(), resolved_version, 0));
+        to_process.push_back((name.clone(), resolved_version, 0));
         *depth_stats.entry(0u32).or_insert(0) += 1;
     }
 
-    while let Some((name, version, depth)) = to_process.pop() {
+    while let Some((name, version, depth)) = to_process.pop_front() {
         if depth >= max_depth {
             log(
                 LogLevel::Trace,
@@ -234,9 +253,7 @@ fn resolve_cpp_dependencies(
             &format!("Resolving transitive dependencies for: {name} (depth {depth})"),
         );
 
-        if let Ok(transitive_deps) =
-            resolve_cpp_transitive_deps(&name, &version, &package_manager, &conan_project_options)
-        {
+        if let Ok(transitive_deps) = resolve_children(&name, &version) {
             log(
                 LogLevel::Trace,
                 &format!(
@@ -249,13 +266,10 @@ fn resolve_cpp_dependencies(
 
             for (dep_name, dep_version) in transitive_deps {
                 if !visited.contains(&dep_name) {
-                    let resolved_dep_version = match endpoint.as_deref() {
-                        Some(base) => resolve_conan_version_at(base, &dep_name, &dep_version),
-                        None => dep_version,
-                    };
+                    let resolved_dep_version = resolve_version(&dep_name, &dep_version);
                     visited.insert(dep_name.clone());
                     all_dependencies.push((dep_name.clone(), resolved_dep_version.clone()));
-                    to_process.push((dep_name, resolved_dep_version, depth + 1));
+                    to_process.push_back((dep_name, resolved_dep_version, depth + 1));
                     *depth_stats.entry(depth + 1).or_insert(0) += 1;
                 } else if dep_version != UNKNOWN_CONAN_VERSION {
                     // One recipe can name the version that another one computes.
@@ -263,7 +277,7 @@ fn resolve_cpp_dependencies(
                         *name == dep_name && version == UNKNOWN_CONAN_VERSION
                     }) {
                         known.1 = dep_version.clone();
-                        to_process.push((dep_name, dep_version, depth + 1));
+                        to_process.push_back((dep_name, dep_version, depth + 1));
                     }
                 }
             }
@@ -3933,5 +3947,52 @@ class App(ConanFile):
             resolved.get("with_ssl"),
             Some(&ConanOptionValue::Str("openssl".to_string()))
         );
+    }
+
+    #[test]
+    fn resolve_cpp_dependencies_visits_each_package_at_its_shortest_depth() {
+        // The same graph through a Conan project: fp needs fx, fq needs fr, fr needs fx, fx needs
+        // fy. A stack walked fr's fx first and marked it visited at the depth limit, so fy could
+        // never be seen.
+        let graph: [(&str, &[&str]); 5] = [
+            ("fp", &["fx"]),
+            ("fq", &["fr"]),
+            ("fr", &["fx"]),
+            ("fx", &["fy"]),
+            ("fy", &[]),
+        ];
+        let resolve_version = |_name: &str, version: &str| version.to_string();
+        let resolve_children =
+            |name: &str, _version: &str| -> Result<Vec<(String, String)>, String> {
+                Ok(graph
+                    .iter()
+                    .find(|(package, _)| *package == name)
+                    .map(|(_, children)| {
+                        children
+                            .iter()
+                            .map(|child| ((*child).to_string(), "1.0".to_string()))
+                            .collect()
+                    })
+                    .unwrap_or_default())
+            };
+
+        for direct in [
+            vec![
+                ("fp".to_string(), "1.0".to_string()),
+                ("fq".to_string(), "1.0".to_string()),
+            ],
+            vec![
+                ("fq".to_string(), "1.0".to_string()),
+                ("fp".to_string(), "1.0".to_string()),
+            ],
+        ] {
+            let mut names: Vec<String> =
+                resolve_cpp_dependencies_using(&direct, 2, resolve_version, resolve_children)
+                    .into_iter()
+                    .map(|(name, _)| name)
+                    .collect();
+            names.sort();
+            assert_eq!(names, ["fp", "fq", "fr", "fx", "fy"]);
+        }
     }
 }
