@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use crate::debug::{log, log_debug, log_error, LogLevel};
 use crate::licenses::{
@@ -342,11 +342,16 @@ pub fn analyze_js_licenses_with_config(
         );
     }
 
+    // Read the npm registry configuration once for the whole project, before the parallel
+    // lookups, so every worker shares the same answer and npm config is not spawned per thread.
+    let npm_config = npm_project_config(project_root);
+
     // Process dependencies in parallel
     all_dependencies
         .par_iter()
         .map(|(name, version)| {
-            let license = get_license_for_package(project_root, name, version, no_local);
+            let license =
+                get_license_for_package(project_root, npm_config.as_ref(), name, version, no_local);
             let is_restrictive =
                 is_license_restrictive(&Some(license.clone()), &known_licenses, config.strict);
 
@@ -1674,6 +1679,7 @@ const UNKNOWN_LICENSE: &str = "Unknown (failed to retrieve)";
 
 fn get_license_for_package(
     project_root: &Path,
+    npm_config: Option<&HashMap<String, String>>,
     name: &str,
     version: &str,
     no_local: bool,
@@ -1697,8 +1703,26 @@ fn get_license_for_package(
     }
 
     // One request per package beats one Node process per package, so the registry answers first
-    // when `npm config` could tell us which registry npm would use.
-    match get_license_from_registry(project_root, name, version) {
+    // when `npm config` could tell us which registry npm would use. Without a config, `npm view`
+    // goes first and the public registry is asked last, as it always was.
+    let Some(config) = npm_config else {
+        log(
+            LogLevel::Info,
+            "Could not read the npm registry configuration; asking npm view first",
+        );
+        if let Some(license) = get_license_from_npm_view(project_root, NPM, name, version) {
+            return license;
+        }
+        log(
+            LogLevel::Info,
+            "npm view could not answer; asking the public npm registry",
+        );
+        return match license_from_registry(DEFAULT_NPM_REGISTRY, name, version) {
+            RegistryAnswer::License(license) => license,
+            RegistryAnswer::NoLicense | RegistryAnswer::Unavailable => UNKNOWN_LICENSE.to_string(),
+        };
+    };
+    match license_from_registry(&registry_from_config(config, name), name, version) {
         RegistryAnswer::License(license) => license,
         // A version that states an empty license has said what it has, and `npm view` reads the
         // same document, so a process cannot answer differently.
@@ -1880,7 +1904,15 @@ pub(crate) fn get_license_from_npm_registry_api(
     version: &str,
 ) -> Option<String> {
     let registry = registry_from_config(&HashMap::new(), package_name);
-    match license_from_registry(&registry, package_name, version) {
+    license_from_npm_registry_api_at(&registry, package_name, version)
+}
+
+fn license_from_npm_registry_api_at(
+    registry: &str,
+    package_name: &str,
+    version: &str,
+) -> Option<String> {
+    match license_from_registry(registry, package_name, version) {
         RegistryAnswer::License(license) => Some(license),
         RegistryAnswer::NoLicense | RegistryAnswer::Unavailable => None,
     }
@@ -1919,30 +1951,6 @@ fn deny_registry(registry: &str) -> bool {
     DENIED_REGISTRIES
         .lock()
         .is_ok_and(|mut denied| denied.insert(registry.to_string()))
-}
-
-/// The license from the registry npm would use, over HTTP: one request per package instead of one
-/// Node process per package.
-///
-/// `npm config ls --json` (run from the directory `npm prefix` gives) tells us the registry and
-/// scoped overrides npm itself would use, including environment and user config, so the common
-/// case goes over HTTP and `npm view` is left for what only it can do: a package from a registry
-/// that refused a request, and a spec a registry cannot answer (`file:`, a git URL, an `npm:`
-/// alias). When npm cannot report its config, `npm view` goes first instead of guessing.
-fn get_license_from_registry(
-    project_root: &Path,
-    package_name: &str,
-    version: &str,
-) -> RegistryAnswer {
-    let Some(config) = npm_project_config(project_root) else {
-        log(
-            LogLevel::Info,
-            "Could not read the npm registry configuration; asking npm view first",
-        );
-        return RegistryAnswer::Unavailable;
-    };
-    let registry = registry_from_config(&config, package_name);
-    license_from_registry(&registry, package_name, version)
 }
 
 fn license_from_registry(registry: &str, package_name: &str, version: &str) -> RegistryAnswer {
@@ -2178,19 +2186,22 @@ fn license_from_packument_version(version: &Value) -> Option<String> {
 /// prefix` gives. `None` means npm could not tell us; the caller then asks `npm view` first
 /// instead of guessing the public registry.
 fn npm_project_config(project_root: &Path) -> Option<HashMap<String, String>> {
-    type ConfigCache = Mutex<HashMap<PathBuf, Option<HashMap<String, String>>>>;
+    type Config = OnceLock<Option<HashMap<String, String>>>;
+    type ConfigCache = Mutex<HashMap<PathBuf, Arc<Config>>>;
     static CONFIGS: LazyLock<ConfigCache> = LazyLock::new(Default::default);
     let key = fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
-    if let Ok(cache) = CONFIGS.lock() {
-        if let Some(cached) = cache.get(&key) {
-            return cached.clone();
-        }
+    let config = CONFIGS.lock().ok().map(|mut cache| {
+        cache
+            .entry(key)
+            .or_insert_with(|| Arc::new(OnceLock::new()))
+            .clone()
+    });
+    match config {
+        Some(config) => config
+            .get_or_init(|| resolve_npm_project_config(project_root))
+            .clone(),
+        None => resolve_npm_project_config(project_root),
     }
-    let resolved = resolve_npm_project_config(project_root);
-    if let Ok(mut cache) = CONFIGS.lock() {
-        cache.insert(key, resolved.clone());
-    }
-    resolved
 }
 
 fn resolve_npm_project_config(project_root: &Path) -> Option<HashMap<String, String>> {
@@ -3897,6 +3908,53 @@ packages:
             }
         });
         (url, seen)
+    }
+
+    /// A registry with only `left-pad` 1.3.0 and a packument whose latest is 1.3.1.
+    fn versioned_registry() -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let mut buffer = [0u8; 2048];
+                let read = stream.read(&mut buffer).unwrap_or(0);
+                let request = String::from_utf8_lossy(&buffer[..read]);
+                let path = request.split_whitespace().nth(1).unwrap_or("/");
+                let (status, body) = match path {
+                    "/left-pad/1.3.0" => (
+                        "200 OK",
+                        r#"{"name":"left-pad","version":"1.3.0","license":"ISC"}"#,
+                    ),
+                    "/left-pad" => (
+                        "200 OK",
+                        r#"{"name":"left-pad","dist-tags":{"latest":"1.3.1"},"versions":{"1.3.0":{"license":"ISC"},"1.3.1":{"license":"MIT"}}}"#,
+                    ),
+                    _ => ("404 Not Found", "{}"),
+                };
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        url
+    }
+
+    #[test]
+    fn an_exact_version_the_registry_lacks_is_unresolved_for_sbom_input() {
+        // `--sbom-input` calls `get_license_from_npm_registry_api`, which must not fall back to the
+        // latest version's license when the pinned one is gone (`left-pad@1.3.99` was WTFPL).
+        let registry = versioned_registry();
+        assert_eq!(
+            license_from_npm_registry_api_at(&registry, "left-pad", "1.3.99"),
+            None
+        );
+        assert_eq!(
+            license_from_npm_registry_api_at(&registry, "left-pad", "1.3.0").as_deref(),
+            Some("ISC")
+        );
     }
 
     #[test]

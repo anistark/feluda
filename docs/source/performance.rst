@@ -1104,8 +1104,8 @@ Memory and CPU
 --------------
 
 Peak resident memory of the recorded run of each cell: median 87 MB, largest 837 MB. Largest per language: Rust 790 MB (zed), Node 311 MB (docusaurus), Python 740 MB (synthetic, 100 direct), Go 43 MB (prometheus), .NET 435 MB (BenchmarkDotNet), Ruby 124 MB (rails), R 63 MB (ggplot2), C++ 16 MB (mapnik), C 18 MB (curl), Java 28 MB (synthetic, 10 direct), several languages 837 MB (grafana). CPU time is small next to wall time for every language that waits on the network (Go at 100
-dependencies: 3.5 s of CPU in 122 s), except Node, which starts one ``npm view`` process per
-package (78 s of CPU in 17 s at 1,000 direct dependencies).
+dependencies: 3.5 s of CPU in 122 s), except Node, whose ``npm view`` fallback starts one
+process per package (78 s of CPU in 17 s at 1,000 direct dependencies).
 
 .. _performance-unauthenticated:
 
@@ -1198,8 +1198,9 @@ What the study found Feluda does slowly today, in order of how much it costs:
    sends 298 requests on a repeat run.
 #. **Go, Python, .NET, R, C and C++ look dependencies up one at a time.** Rust, Node, Java and Ruby
    run in parallel. This is why Go costs about 0.9 s per module, and why kubernetes and prometheus exceed 20 minutes.
-#. **Node starts one** ``npm view`` **process per package** it cannot read from ``node_modules``,
-   including platform specific optional packages, at about 0.35 to 0.5 s each on a first run.
+#. **Node starts** ``npm view`` **only for packages its registry lookup cannot answer** (a
+   credentialed registry, an ``npm:`` alias, or a version the registry no longer lists), at
+   about 0.35 to 0.5 s each on a first run.
 #. **No connect timeout.** A registry address that never answers costs the full 30 s request
    timeout, and Maven Central's search API does this for about half of its requests.
    ``dotnet list package`` has no timeout at all.

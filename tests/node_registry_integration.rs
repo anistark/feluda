@@ -27,6 +27,7 @@ use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -229,6 +230,7 @@ echo "$@" >> '__LOG__'
 echo "$PWD" >> '__CWDLOG__'
 case "$1" in
   view)
+    if [ -n "${FAKE_NPM_VIEW_FAIL:-}" ]; then exit 1; fi
     echo '"WTFPL"'
     ;;
   prefix)
@@ -326,11 +328,16 @@ fn scan_with_env(root: &Path, project: &Path, log: &Path, envs: &[(&str, &str)])
         .env_remove("HTTPS_PROXY")
         .env_remove("http_proxy")
         .env_remove("https_proxy")
+        .env_remove("ALL_PROXY")
+        .env_remove("all_proxy")
+        .env_remove("no_proxy")
         .env_remove("npm_config_registry")
         .env_remove("NPM_CONFIG_REGISTRY")
         .env_remove("NPM_CONFIG_USERCONFIG")
+        .env_remove("npm_config_userconfig")
         .env_remove("FAKE_NPM_PREFIX_DIR")
-        .env_remove("FAKE_NPM_CONFIG_FAIL");
+        .env_remove("FAKE_NPM_CONFIG_FAIL")
+        .env_remove("FAKE_NPM_VIEW_FAIL");
     for (key, value) in envs {
         command.env(key, value);
     }
@@ -663,5 +670,188 @@ fn a_failing_npm_config_goes_to_npm_view_without_a_registry_request() {
             .iter()
             .any(|args| args == "view left-pad@1.3.0 license --json"),
         "npm view was not asked after npm config failed"
+    );
+}
+
+/// A proxy that refuses CONNECT, so a public registry request is observed without the network.
+fn refusing_proxy() -> (String, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("failed to bind the proxy stub");
+    let proxy = format!(
+        "http://{}",
+        listener.local_addr().expect("no proxy address")
+    );
+    let seen = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&seen);
+    thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            let head = read_head(stream.try_clone().expect("failed to clone the stream"));
+            if head.starts_with("CONNECT registry.npmjs.org:443") {
+                counted.fetch_add(1, Ordering::SeqCst);
+            }
+            let _ = stream.write_all(
+                b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+        }
+    });
+    (proxy, seen)
+}
+
+#[test]
+fn without_npm_on_path_the_public_registry_is_asked_last() {
+    let temp = tempfile::tempdir().expect("failed to create the temp directory");
+    let root = temp.path();
+    seed_caches(root);
+    let project = project(root, "");
+    let empty_bin = root.join("empty-bin");
+    fs::create_dir_all(&empty_bin).expect("failed to create the empty PATH directory");
+    let (proxy, seen) = refusing_proxy();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_feluda"))
+        .args([
+            "--path",
+            project.to_str().expect("path is not UTF-8"),
+            "--json",
+        ])
+        .current_dir(root)
+        .env("PATH", &empty_bin)
+        .env("HOME", root)
+        .env("XDG_CACHE_HOME", root.join("cache"))
+        .env("LOCALAPPDATA", root.join("cache"))
+        .env("FELUDA_CLEARLYDEFINED_ENABLED", "false")
+        .env("FELUDA_REQUEST_STATS", root.join("requests.json"))
+        .env("HTTPS_PROXY", &proxy)
+        .env("https_proxy", &proxy)
+        .env_remove("NO_PROXY")
+        .env_remove("no_proxy")
+        .env_remove("ALL_PROXY")
+        .env_remove("all_proxy")
+        .env_remove("HTTP_PROXY")
+        .env_remove("http_proxy")
+        .env_remove("npm_config_registry")
+        .env_remove("NPM_CONFIG_REGISTRY")
+        .env_remove("NPM_CONFIG_USERCONFIG")
+        .env_remove("npm_config_userconfig")
+        .output()
+        .expect("failed to run feluda");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "feluda exited with {:?}\nstderr: {stderr}",
+        output.status.code()
+    );
+
+    // With no npm to read the config or ask `npm view`, the public registry is still asked.
+    assert_eq!(seen.load(Ordering::SeqCst), 1);
+    let tally = tally(root);
+    assert_eq!(
+        tally["hosts"]["registry.npmjs.org"]["requests"], 1,
+        "tally: {tally:#?}"
+    );
+    // The refused request leaves the package unresolved rather than silently guessing.
+    assert_eq!(
+        license_of(&report(&output), "left-pad"),
+        "Unknown (failed to retrieve)"
+    );
+}
+
+#[test]
+fn a_failing_npm_view_after_config_failure_asks_the_public_registry_last() {
+    let temp = tempfile::tempdir().expect("failed to create the temp directory");
+    let root = temp.path();
+    seed_caches(root);
+    let project = project(root, "");
+    let log = fake_npm(&root.join("bin"));
+    let (proxy, seen) = refusing_proxy();
+
+    let output = scan_with_env(
+        root,
+        &project,
+        &log,
+        &[
+            ("FAKE_NPM_CONFIG_FAIL", "1"),
+            ("FAKE_NPM_VIEW_FAIL", "1"),
+            ("HTTPS_PROXY", proxy.as_str()),
+            ("https_proxy", proxy.as_str()),
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "feluda exited with {:?}\nstderr: {stderr}",
+        output.status.code()
+    );
+
+    let arguments = npm_arguments(&log);
+    assert!(
+        arguments.iter().any(|args| *args == "config ls --json"),
+        "npm config was not asked: {arguments:?}"
+    );
+    assert!(
+        arguments
+            .iter()
+            .any(|args| args == "view left-pad@1.3.0 license --json"),
+        "npm view was not asked before the public registry: {arguments:?}"
+    );
+    assert_eq!(seen.load(Ordering::SeqCst), 1);
+    let tally = tally(root);
+    assert_eq!(
+        tally["hosts"]["registry.npmjs.org"]["requests"], 1,
+        "tally: {tally:#?}"
+    );
+    assert_eq!(
+        license_of(&report(&output), "left-pad"),
+        "Unknown (failed to retrieve)"
+    );
+}
+
+#[test]
+fn npm_config_is_read_once_per_project() {
+    let temp = tempfile::tempdir().expect("failed to create the temp directory");
+    let root = temp.path();
+    seed_caches(root);
+    let stub = Stub::start();
+    let log = fake_npm(&root.join("bin"));
+    let project = project(root, &format!("registry={}/\n", stub.url));
+    let packages: Vec<String> = (0..8)
+        .map(|i| format!(r#""node_modules/dep{i}": {{"name": "dep{i}", "version": "1.3.0"}}"#))
+        .collect();
+    fs::write(
+        project.join("package-lock.json"),
+        format!(
+            r#"{{"name":"fixture-node-project","version":"1.0.0","lockfileVersion":3,"packages":{{{}}}}}"#,
+            packages.join(",")
+        ),
+    )
+    .expect("failed to write package-lock.json");
+    for i in 0..8 {
+        stub.answer(
+            &format!("/dep{i}/1.3.0"),
+            200,
+            r#"{"name":"dep","version":"1.3.0","license":"ISC"}"#,
+        );
+    }
+
+    let output = scan_with_env(root, &project, &log, &[("RAYON_NUM_THREADS", "8")]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "feluda exited with {:?}\nstderr: {stderr}",
+        output.status.code()
+    );
+    assert_eq!(report(&output).len(), 8);
+
+    let arguments = npm_arguments(&log);
+    assert_eq!(
+        arguments.iter().filter(|args| *args == "prefix").count(),
+        1,
+        "npm prefix was run more than once: {arguments:?}"
+    );
+    assert_eq!(
+        arguments
+            .iter()
+            .filter(|args| *args == "config ls --json")
+            .count(),
+        1,
+        "npm config ls was run more than once: {arguments:?}"
     );
 }
