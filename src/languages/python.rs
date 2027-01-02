@@ -1,6 +1,6 @@
 use rayon::prelude::*;
 use serde_json::Value;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -1158,9 +1158,24 @@ fn parse_pip_compile_output(output: &str) -> Vec<(String, String)> {
 
 /// Resolve transitive dependencies using PyPI API with configurable depth limit
 fn resolve_with_pypi(direct_deps: &[(String, String)], max_depth: u32) -> Vec<(String, String)> {
-    let mut all_deps = HashMap::new();
+    resolve_with_pypi_using(direct_deps, max_depth, fetch_pypi_dependencies)
+}
+
+/// [`resolve_with_pypi`] with the registry replaced by `fetch_dependencies`, so a test needs no
+/// network.
+///
+/// The queue is FIFO, so a package is visited at its shortest distance from a direct dependency and
+/// the requirements file's line order stops mattering: the pinned version a project declares is
+/// recorded before the constraint a dependency states, and the first version found for a name is
+/// the one kept ([#385](https://github.com/anistark/feluda/issues/385)).
+fn resolve_with_pypi_using(
+    direct_deps: &[(String, String)],
+    max_depth: u32,
+    fetch_dependencies: impl Fn(&str, &str) -> Result<Vec<(String, String)>, String>,
+) -> Vec<(String, String)> {
+    let mut all_deps: HashMap<String, String> = HashMap::new();
     let mut processed = HashSet::new();
-    let mut to_process: Vec<(String, String, u32)> = direct_deps
+    let mut to_process: VecDeque<(String, String, u32)> = direct_deps
         .iter()
         .map(|(name, version)| (name.clone(), version.clone(), 0))
         .collect();
@@ -1177,7 +1192,7 @@ fn resolve_with_pypi(direct_deps: &[(String, String)], max_depth: u32) -> Vec<(S
     let mut depth_stats = HashMap::new();
 
     // Iteratively resolve dependencies with depth tracking
-    while let Some((name, version, depth)) = to_process.pop() {
+    while let Some((name, version, depth)) = to_process.pop_front() {
         let key = format!("{name}@{version}");
         if processed.contains(&key) {
             continue;
@@ -1193,7 +1208,11 @@ fn resolve_with_pypi(direct_deps: &[(String, String)], max_depth: u32) -> Vec<(S
         }
 
         processed.insert(key);
-        all_deps.insert(name.clone(), version.clone());
+        // The nearest requirement wins: a pinned `urllib3==1.26.20` in the project stays, even
+        // when a dependency's `urllib3>=1.21.1` arrives later.
+        all_deps
+            .entry(name.clone())
+            .or_insert_with(|| version.clone());
 
         // Track depth statistics
         *depth_stats.entry(depth).or_insert(0) += 1;
@@ -1204,7 +1223,7 @@ fn resolve_with_pypi(direct_deps: &[(String, String)], max_depth: u32) -> Vec<(S
         );
 
         // Fetch dependencies for this package
-        if let Ok(transitive_deps) = fetch_pypi_dependencies(&name, &version) {
+        if let Ok(transitive_deps) = fetch_dependencies(&name, &version) {
             log(
                 LogLevel::Info,
                 &format!(
@@ -1218,7 +1237,7 @@ fn resolve_with_pypi(direct_deps: &[(String, String)], max_depth: u32) -> Vec<(S
             for (dep_name, dep_version) in transitive_deps {
                 let dep_key = format!("{dep_name}@{dep_version}");
                 if !processed.contains(&dep_key) {
-                    to_process.push((dep_name, dep_version, depth + 1));
+                    to_process.push_back((dep_name, dep_version, depth + 1));
                 }
             }
         }
@@ -2564,5 +2583,36 @@ dependencies = ["click>=8.0"]
             detect_local_python_package_license(root, "./pkg_poetry").as_deref(),
             Some("ISC")
         );
+    }
+
+    #[test]
+    fn resolve_with_pypi_keeps_the_pinned_version_in_either_manifest_order() {
+        // requests states `urllib3>=1.21.1`, which parses to 1.21.1. Before the queue was FIFO, a
+        // requirements file that listed requests first let that constraint replace the project's
+        // own `urllib3==1.26.20` pin (the license was then looked up for the wrong version).
+        let fetch = |name: &str, _version: &str| -> Result<Vec<(String, String)>, String> {
+            Ok(match name {
+                "requests" => vec![("urllib3".to_string(), "1.21.1".to_string())],
+                _ => Vec::new(),
+            })
+        };
+
+        let expected = vec![
+            ("requests".to_string(), "2.32.3".to_string()),
+            ("urllib3".to_string(), "1.26.20".to_string()),
+        ];
+
+        for direct in [
+            vec![
+                ("requests".to_string(), "2.32.3".to_string()),
+                ("urllib3".to_string(), "1.26.20".to_string()),
+            ],
+            vec![
+                ("urllib3".to_string(), "1.26.20".to_string()),
+                ("requests".to_string(), "2.32.3".to_string()),
+            ],
+        ] {
+            assert_eq!(resolve_with_pypi_using(&direct, 10, fetch), expected);
+        }
     }
 }
