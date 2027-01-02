@@ -322,8 +322,8 @@ Memory and CPU
 --------------
 
 @@MEMORY@@ CPU time is small next to wall time for every language that waits on the network (Go at 100
-dependencies: @@GO_CPU@@ s of CPU in @@GO_WALL@@ s), except Node, which starts one ``npm view`` process per
-package (@@NODE_CPU@@ s of CPU in @@NODE_WALL@@ s at @@NODE_RUNG@@ direct dependencies).
+dependencies: @@GO_CPU@@ s of CPU in @@GO_WALL@@ s), except Node, whose ``npm view`` fallback starts one
+process per package (@@NODE_CPU@@ s of CPU in @@NODE_WALL@@ s at @@NODE_RUNG@@ direct dependencies).
 
 .. _performance-unauthenticated:
 
@@ -377,8 +377,9 @@ What the study found Feluda does slowly today, in order of how much it costs:
    sends @@GO_TOP_WARM_REQS@@ requests on a repeat run.
 #. **Go, Python, .NET, R, C and C++ look dependencies up one at a time.** Rust, Node, Java and Ruby
    run in parallel. This is why Go costs about @@GO_PER_DEP@@ s per module, and why @@GO_DNF@@.
-#. **Node starts one** ``npm view`` **process per package** it cannot read from ``node_modules``,
-   including platform specific optional packages, at about @@NODE_PER_PKG_MIN@@ to @@NODE_PER_PKG_MAX@@ s each on a first run.
+#. **Node starts** ``npm view`` **only for packages its registry lookup cannot answer** (a
+   credentialed registry, an ``npm:`` alias, or a version the registry no longer lists), at
+   about @@NODE_PER_PKG_MIN@@ to @@NODE_PER_PKG_MAX@@ s each on a first run.
 #. **No connect timeout.** A registry address that never answers costs the full 30 s request
    timeout, and Maven Central's search API does this for about half of its requests.
    ``dotnet list package`` has no timeout at all.

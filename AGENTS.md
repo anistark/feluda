@@ -70,7 +70,7 @@ src/reporter.rs — format output (text/JSON/YAML/CI/gist)
 | Language | Manifest File(s) | Parser Module | Local License Detection |
 |----------|-------------------|---------------|------------------------|
 | **Rust** | `Cargo.toml` | `src/languages/rust.rs` | `Cargo.toml` license field |
-| **Node.js** | `package.json`, `pnpm-lock.yaml` | `src/languages/node.rs` | `node_modules/.pnpm/<name>@<version>` store entry, then `node_modules/*/LICENSE` files |
+| **Node.js** | `package.json`, `pnpm-lock.yaml` | `src/languages/node.rs` | `node_modules/.pnpm/<name>@<version>` store entry, then `node_modules/*/LICENSE` files; unresolved packages go to the registry from `npm config ls --json` over HTTP, then `npm view`, then the public registry only when the config could not be read and `npm view` also failed |
 | **Go** | `go.mod`, `go.work` | `src/languages/go.rs` | — |
 | **Python** | `requirements.txt`, `Pipfile.lock`, `pip_freeze.txt`, `pyproject.toml` | `src/languages/python.rs` | — (dependencies resolved by `uv` when it is on `PATH`) |
 | **C** | `configure.ac`, `configure.in`, `Makefile` | `src/languages/c.rs` | — |
